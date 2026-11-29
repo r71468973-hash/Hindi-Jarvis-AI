@@ -71,3 +71,66 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # Only publish from main or a manual run on main. Pull requests never publish.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Scoped to this job only: the build job stays read-only.
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Hindi-Jarvis-APK
+          path: release-assets
+
+      - name: Determine release tag from versionName
+        run: |
+          VERSION_NAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not read versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          echo "RELEASE_TAG=v${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Release tag: v${VERSION_NAME}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          APK="release-assets/app-debug.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::$APK is missing from the downloaded artifact"
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            # Release already exists for this tag: replace its APK instead of creating a duplicate.
+            echo "Release $RELEASE_TAG already exists; updating APK asset."
+            gh release upload "$RELEASE_TAG" "$APK" --clobber
+          else
+            echo "Creating release $RELEASE_TAG."
+            gh release create "$RELEASE_TAG" "$APK" \
+              --title "Hindi Jarvis AI $RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --generate-notes
+          fi
+
+      - name: Verify release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$RELEASE_TAG" --json tagName,name,url,assets \
+            --jq '"\(.tagName) \(.url)\n" + ([.assets[] | "asset: \(.name) (\(.size) bytes)"] | join("\n"))'
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qx "app-debug.apk"
