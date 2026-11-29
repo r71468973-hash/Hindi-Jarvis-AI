@@ -1,0 +1,15 @@
+{
+  "name": "hindi-jarvis-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OpenAI-compatible HTTPS proxy for Hindi Jarvis AI. Keeps provider API keys off the device.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}

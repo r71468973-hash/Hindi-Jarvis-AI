@@ -1,0 +1,304 @@
+package com.agentic91.hindijarvis.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.agentic91.hindijarvis.AppLanguage
+import com.agentic91.hindijarvis.data.ChatMessage
+import com.agentic91.hindijarvis.data.Role
+import com.agentic91.hindijarvis.data.SettingsStore
+import com.agentic91.hindijarvis.logic.LocalCommandProcessor
+import com.agentic91.hindijarvis.net.JarvisApiClient
+import com.agentic91.hindijarvis.net.isOnline
+import com.agentic91.hindijarvis.voice.SpeechError
+import com.agentic91.hindijarvis.voice.SpeechInput
+import com.agentic91.hindijarvis.voice.TtsManager
+import java.time.ZonedDateTime
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class JarvisUiState(
+    val language: AppLanguage = AppLanguage.HINDI,
+    val listening: Boolean = false,
+    val speaking: Boolean = false,
+    val thinking: Boolean = false,
+    val level: Float = 0f,
+    val partial: String = "",
+    val online: Boolean = false,
+    val speechAvailable: Boolean = false,
+    val micGranted: Boolean = false,
+    val backendUrl: String = "",
+    val model: String = SettingsStore.DEFAULT_MODEL,
+    val clientToken: String = "",
+    val notice: String? = null
+)
+
+class JarvisViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val settings = SettingsStore(application)
+    private val api = JarvisApiClient()
+
+    private val _state = MutableStateFlow(
+        JarvisUiState(
+            language = settings.language,
+            online = isOnline(application),
+            speechAvailable = SpeechInput.isAvailable(application),
+            backendUrl = settings.backendUrl,
+            model = settings.model,
+            clientToken = settings.clientToken
+        )
+    )
+    val state: StateFlow<JarvisUiState> = _state.asStateFlow()
+
+    private val _messages = MutableStateFlow(listOf(welcomeMessage(settings.language)))
+    val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    private var aiJob: Job? = null
+
+    private val speech = SpeechInput(application, object : SpeechInput.Listener {
+        override fun onStarted() {
+            _state.update { it.copy(listening = true, partial = "", notice = null) }
+        }
+
+        override fun onLevel(level: Float) {
+            _state.update { it.copy(level = level) }
+        }
+
+        override fun onPartial(text: String) {
+            _state.update { it.copy(partial = text) }
+        }
+
+        override fun onResult(text: String) {
+            _state.update { it.copy(partial = "") }
+            submit(text)
+        }
+
+        override fun onError(error: SpeechError) {
+            _state.update { it.copy(partial = "") }
+            addMessage(Role.ERROR, speechErrorText(error))
+        }
+
+        override fun onStopped() {
+            _state.update { it.copy(listening = false, level = 0f) }
+        }
+    })
+
+    private val tts = TtsManager(
+        application,
+        onSpeaking = { speaking -> _state.update { it.copy(speaking = speaking) } },
+        onNotice = { notice -> _state.update { it.copy(notice = notice) } }
+    )
+
+    init {
+        // Refresh online/offline status periodically so the HUD chip stays accurate.
+        viewModelScope.launch {
+            while (true) {
+                _state.update { it.copy(online = isOnline(getApplication())) }
+                delay(5_000)
+            }
+        }
+    }
+
+    // ---- Voice ----
+
+    fun onMicPressed() {
+        if (_state.value.listening) speech.stop() else startListening()
+    }
+
+    fun startListening() {
+        if (!_state.value.speechAvailable) {
+            addMessage(Role.ERROR, speechErrorText(SpeechError.UNAVAILABLE))
+            return
+        }
+        // Stop speaking first so the microphone does not pick up Jarvis's own voice.
+        tts.stop()
+        speech.start(_state.value.language)
+    }
+
+    fun setMicGranted(granted: Boolean) {
+        _state.update { it.copy(micGranted = granted) }
+    }
+
+    // ---- Text input and commands ----
+
+    fun submitText(text: String) = submit(text)
+
+    fun clearChat() {
+        aiJob?.cancel()
+        aiJob = null
+        tts.stop()
+        _messages.value = listOf(welcomeMessage(_state.value.language))
+        _state.update { it.copy(thinking = false) }
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        settings.language = language
+        _state.update { it.copy(language = language) }
+    }
+
+    fun dismissNotice() {
+        _state.update { it.copy(notice = null) }
+    }
+
+    /** Returns an error message to show the user, or null when saved. */
+    fun saveSettings(url: String, model: String, token: String): String? {
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isNotEmpty() && !trimmedUrl.startsWith("https://", ignoreCase = true)) {
+            return tr("बैकएंड URL HTTPS से शुरू होना चाहिए।", "Backend URL must start with https://")
+        }
+        settings.backendUrl = trimmedUrl.trimEnd('/')
+        settings.model = model.trim().ifEmpty { SettingsStore.DEFAULT_MODEL }
+        settings.clientToken = token.trim()
+        _state.update {
+            it.copy(
+                backendUrl = settings.backendUrl,
+                model = settings.model,
+                clientToken = settings.clientToken
+            )
+        }
+        return null
+    }
+
+    private fun submit(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        addMessage(Role.USER, text)
+
+        val language = _state.value.language
+        val local = LocalCommandProcessor.process(text, language, ZonedDateTime.now())
+
+        val packageToOpen = local.openPackage
+        if (packageToOpen != null) {
+            val opened = openApp(packageToOpen)
+            respond(
+                if (opened) local.reply
+                else tr("यह ऐप इस डिवाइस पर इंस्टॉल नहीं है।", "That app is not installed on this device.")
+            )
+            return
+        }
+        if (local.handled) {
+            respond(local.reply)
+            return
+        }
+        askAi(text)
+    }
+
+    private fun openApp(packageName: String): Boolean {
+        val app = getApplication<Application>()
+        return try {
+            val intent = app.packageManager.getLaunchIntentForPackage(packageName) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            app.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ---- Online AI ----
+
+    private fun askAi(text: String) {
+        if (aiJob?.isActive == true) {
+            addMessage(Role.ERROR, tr("पिछला जवाब अभी आ रहा है, कृपया प्रतीक्षा करें।", "Still waiting for the previous reply."))
+            return
+        }
+        if (settings.backendUrl.isBlank()) {
+            respond(
+                tr(
+                    "AI सुविधा के लिए Settings में बैकएंड URL डालें। ऑफलाइन कमांड (समय, तारीख, गणना, ऐप खोलना) अभी भी काम करते हैं।",
+                    "To use AI, add your backend URL in Settings. Offline commands (time, date, calculator, open apps) still work."
+                )
+            )
+            return
+        }
+        if (!isOnline(getApplication())) {
+            respond(
+                tr(
+                    "इंटरनेट नहीं है। ऑफलाइन कमांड उपलब्ध हैं: समय, तारीख, गणना, ऐप खोलना।",
+                    "No internet connection. Offline commands are available: time, date, calculator, open apps."
+                )
+            )
+            return
+        }
+
+        // Context: the last 12 user/assistant turns. Error bubbles are not sent to the model.
+        val history = _messages.value
+            .filter { it.role == Role.USER || it.role == Role.ASSISTANT }
+            .takeLast(12)
+            .map { (if (it.role == Role.USER) "user" else "assistant") to it.text }
+
+        _state.update { it.copy(thinking = true) }
+        aiJob = viewModelScope.launch {
+            val result = api.chat(settings.backendUrl, settings.clientToken, settings.model, history)
+            _state.update { it.copy(thinking = false) }
+            result.fold(
+                onSuccess = { reply -> respond(reply) },
+                onFailure = { error ->
+                    addMessage(Role.ERROR, error.message ?: tr("अज्ञात त्रुटि", "Unknown error"))
+                }
+            )
+        }
+    }
+
+    // ---- Helpers ----
+
+    private fun respond(text: String) {
+        addMessage(Role.ASSISTANT, text)
+        tts.speak(text, _state.value.language)
+    }
+
+    private fun addMessage(role: Role, text: String) {
+        _messages.update { it + ChatMessage(role = role, text = text) }
+    }
+
+    private fun tr(hi: String, en: String): String = _state.value.language.t(hi, en)
+
+    private fun speechErrorText(error: SpeechError): String = when (error) {
+        SpeechError.UNAVAILABLE -> tr(
+            "इस डिवाइस पर वॉइस पहचान उपलब्ध नहीं है। नीचे टेक्स्ट से कमांड दें।",
+            "Speech recognition is not available on this device. Type your command below."
+        )
+        SpeechError.NO_MATCH, SpeechError.TIMEOUT -> tr(
+            "कुछ सुनाई नहीं दिया। फिर से बोलें।",
+            "I didn't catch that. Please try again."
+        )
+        SpeechError.NETWORK -> tr(
+            "स्पीच सेवा से कनेक्शन नहीं हो पाया। ऑफलाइन हिंदी पहचान के लिए भाषा डाउनलोड करें, या टेक्स्ट से लिखें।",
+            "Could not reach the speech service. Download offline speech data or type your command."
+        )
+        SpeechError.PERMISSION -> tr(
+            "माइक्रोफ़ोन की अनुमति नहीं है। अनुमति दें और फिर प्रयास करें।",
+            "Microphone permission is missing. Grant it and try again."
+        )
+        SpeechError.LANGUAGE -> tr(
+            "इस भाषा का स्पीच डेटा डिवाइस पर नहीं है। Google Speech से हिंदी/अंग्रेज़ी ऑफलाइन पैक डाउनलोड करें, या टेक्स्ट से लिखें।",
+            "This language's speech data is not installed. Download the offline pack or type your command."
+        )
+        SpeechError.BUSY -> tr(
+            "वॉइस इंजन व्यस्त है। थोड़ी देर बाद प्रयास करें।",
+            "The voice recognizer is busy. Try again shortly."
+        )
+        SpeechError.OTHER -> tr("वॉइस त्रुटि। फिर से प्रयास करें।", "Voice error. Please try again.")
+    }
+
+    private fun welcomeMessage(language: AppLanguage) = ChatMessage(
+        role = Role.ASSISTANT,
+        text = language.t(
+            "नमस्ते! मैं Hindi Jarvis हूँ। माइक दबाकर बोलें या नीचे लिखें।",
+            "Hello! I am Hindi Jarvis. Press the mic to speak or type below."
+        )
+    )
+
+    override fun onCleared() {
+        aiJob?.cancel()
+        speech.release()
+        tts.shutdown()
+        super.onCleared()
+    }
+}
