@@ -52,6 +52,18 @@ jobs:
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      - name: Verify APK output
+        if: always()
+        run: |
+          echo "== APK files under app/build/outputs =="
+          find app/build/outputs -type f -name "*.apk" -print || true
+          echo "== contents of app/build/outputs/apk/debug/ =="
+          ls -la app/build/outputs/apk/debug/ || true
+          if [ ! -f app/build/outputs/apk/debug/app-debug.apk ]; then
+            echo "::error::app/build/outputs/apk/debug/app-debug.apk was not produced"
+            exit 1
+          fi
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
