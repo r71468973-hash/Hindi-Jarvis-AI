@@ -1,0 +1,14 @@
+# Cloudflare Worker config for Hindi Jarvis AI.
+# This file holds NO secrets. Set secrets with `wrangler secret put` (see cloud/README.md).
+name = "hindi-jarvis-cloud"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+
+[vars]
+# Model used when the app does not send one.
+DEFAULT_MODEL = "gpt-4o-mini"
+# Models the app may request. Provider model IDs change over time: verify them
+# against the OpenAI and Gemini docs before deploying.
+ALLOWED_MODELS = "gpt-4o-mini,gemini-2.5-flash"
+# Requests per minute per client IP (best-effort, see worker.js).
+RATE_LIMIT_PER_MINUTE = "30"

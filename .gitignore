@@ -17,3 +17,8 @@
 # Backend secrets. Never commit real keys.
 backend/.env
 backend/node_modules/
+
+# Cloudflare Worker local secrets and build output
+cloud/.dev.vars
+cloud/.wrangler/
+cloud/node_modules/
