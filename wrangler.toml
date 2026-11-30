@@ -1,0 +1,16 @@
+# Root Wrangler config. Cloudflare builds from the repository root, so this file tells
+# it that this is a Worker (not a static Pages site) and where the Worker entry point is.
+# The Worker code stays in cloud/src/worker.js. This file holds NO secrets.
+# Set secrets with `npx wrangler secret put <NAME>` (see cloud/README.md).
+name = "hindi-jarvis-cloud"
+main = "cloud/src/worker.js"
+compatibility_date = "2025-09-01"
+
+[vars]
+# Model used when the app does not send one.
+DEFAULT_MODEL = "gpt-4o-mini"
+# Models the app may request. Provider model IDs change over time: verify them
+# against the OpenAI and Gemini docs before deploying.
+ALLOWED_MODELS = "gpt-4o-mini,gemini-2.5-flash"
+# Requests per minute per client IP (best-effort, see worker.js).
+RATE_LIMIT_PER_MINUTE = "30"
