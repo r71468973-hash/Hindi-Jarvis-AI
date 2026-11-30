@@ -16,9 +16,31 @@ android {
         versionName = "1.0.0"
     }
 
+    // Release signing:
+    //  - If the JARVIS_KEYSTORE_* environment variables are set (CI secrets), the release APK
+    //    is signed with that keystore. Use the same keystore for every release so updates install.
+    //  - Otherwise the release APK is signed with the standard debug key. It installs on any
+    //    phone (sideload), but it is not suitable for the Play Store.
+    signingConfigs {
+        create("jarvisRelease") {
+            val keystorePath = System.getenv("JARVIS_KEYSTORE_PATH")
+            if (keystorePath != null) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("JARVIS_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("JARVIS_KEY_ALIAS")
+                keyPassword = System.getenv("JARVIS_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = if (System.getenv("JARVIS_KEYSTORE_PATH") != null) {
+                signingConfigs.getByName("jarvisRelease")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isDebuggable = true
@@ -55,6 +77,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    // Encrypted storage for the backend access token.
+    implementation("androidx.security:security-crypto:1.0.0")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)

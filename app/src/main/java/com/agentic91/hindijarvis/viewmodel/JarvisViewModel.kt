@@ -23,6 +23,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+/** Result of the last check against the Cloudflare backend (GET /health and GET /api/models). */
+enum class BackendState { UNKNOWN, CHECKING, CONNECTED, FAILED }
+
 data class JarvisUiState(
     val language: AppLanguage = AppLanguage.HINDI,
     val listening: Boolean = false,
@@ -36,7 +39,10 @@ data class JarvisUiState(
     val backendUrl: String = "",
     val model: String = SettingsStore.DEFAULT_MODEL,
     val clientToken: String = "",
-    val notice: String? = null
+    val notice: String? = null,
+    val backendState: BackendState = BackendState.UNKNOWN,
+    val backendMessage: String = "",
+    val availableModels: List<String> = SettingsStore.SUPPORTED_MODELS
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,6 +102,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     init {
+        // Check the backend once at launch (only when a URL is saved).
+        if (settings.backendUrl.isNotBlank()) testConnection()
+
         // Refresh online/offline status periodically so the HUD chip stays accurate.
         viewModelScope.launch {
             while (true) {
@@ -103,6 +112,62 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 delay(5_000)
             }
         }
+    }
+
+    // ---- Backend connection and model selection ----
+
+    /** Checks GET /health, then GET /api/models with the saved token (which also validates the token). */
+    fun testConnection() {
+        val url = settings.backendUrl
+        val token = settings.clientToken
+        if (url.isBlank()) {
+            _state.update {
+                it.copy(
+                    backendState = BackendState.FAILED,
+                    backendMessage = tr("बैकएंड URL नहीं डाला गया है।", "No backend URL set.")
+                )
+            }
+            return
+        }
+        _state.update {
+            it.copy(backendState = BackendState.CHECKING, backendMessage = tr("जाँच रहा हूँ...", "Checking..."))
+        }
+        viewModelScope.launch {
+            val health = api.health(url)
+            if (health.isFailure) {
+                _state.update {
+                    it.copy(backendState = BackendState.FAILED, backendMessage = health.exceptionOrNull()?.message.orEmpty())
+                }
+                return@launch
+            }
+            api.models(url, token).fold(
+                onSuccess = { list ->
+                    val ids = list.map { it.id }.ifEmpty { SettingsStore.SUPPORTED_MODELS }
+                    _state.update {
+                        it.copy(
+                            backendState = BackendState.CONNECTED,
+                            availableModels = ids,
+                            backendMessage = tr(
+                                "सर्वर ऑनलाइन है। टोकन सही है।",
+                                "Server online. Access token accepted."
+                            )
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    _state.update {
+                        it.copy(backendState = BackendState.FAILED, backendMessage = e.message.orEmpty())
+                    }
+                }
+            )
+        }
+    }
+
+    /** Selects one of the models the app supports. The choice is saved and used for the next chat. */
+    fun setModel(model: String) {
+        if (model !in SettingsStore.SUPPORTED_MODELS) return
+        settings.model = model
+        _state.update { it.copy(model = model) }
     }
 
     // ---- Voice ----
@@ -162,6 +227,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 clientToken = settings.clientToken
             )
         }
+        testConnection()
         return null
     }
 

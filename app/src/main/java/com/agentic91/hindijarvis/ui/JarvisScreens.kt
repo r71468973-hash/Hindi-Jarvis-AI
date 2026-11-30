@@ -80,6 +80,7 @@ import com.agentic91.hindijarvis.data.ChatMessage
 import com.agentic91.hindijarvis.data.Role
 import com.agentic91.hindijarvis.ui.components.VoiceOrb
 import com.agentic91.hindijarvis.ui.theme.JarvisColors
+import com.agentic91.hindijarvis.viewmodel.BackendState
 import com.agentic91.hindijarvis.viewmodel.JarvisUiState
 import com.agentic91.hindijarvis.viewmodel.JarvisViewModel
 import com.agentic91.hindijarvis.AppLanguage
@@ -150,6 +151,8 @@ fun HomeScreen(viewModel: JarvisViewModel, onOpenSettings: () -> Unit) {
         }, onClear = viewModel::clearChat, onSettings = onOpenSettings)
 
         Spacer(Modifier.height(4.dp))
+
+        ConnectionBar(state = state)
 
         Box(
             modifier = Modifier
@@ -258,6 +261,39 @@ private fun HeaderBar(
             Icon(Icons.Filled.Settings, contentDescription = lang.t("सेटिंग्स", "Settings"), tint = JarvisColors.Primary)
         }
     }
+}
+
+/** Backend connection state and the selected model, shown above the voice orb. */
+@Composable
+private fun ConnectionBar(state: JarvisUiState) {
+    val lang = state.language
+    val (label, color) = when (state.backendState) {
+        BackendState.CONNECTED -> lang.t("सर्वर जुड़ा है", "Backend connected") to JarvisColors.Online
+        BackendState.CHECKING -> lang.t("जाँच रहा हूँ...", "Checking...") to JarvisColors.PrimaryGlow
+        BackendState.FAILED -> lang.t("सर्वर से कनेक्ट नहीं", "Backend not reachable") to JarvisColors.Error
+        BackendState.UNKNOWN -> lang.t("सर्वर स्थिति अज्ञात", "Backend status unknown") to JarvisColors.TextDim
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        StatusDot(color = color)
+        Spacer(Modifier.width(6.dp))
+        Text(text = label, color = color, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Text(
+            text = "${lang.t("मॉडल", "Model")}: ${state.model}",
+            color = JarvisColors.PrimaryGlow,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun ConnectionStatusText(state: JarvisUiState) {
+    if (state.backendMessage.isBlank()) return
+    val color = if (state.backendState == BackendState.FAILED) JarvisColors.Error else JarvisColors.Online
+    Text(text = state.backendMessage, color = color, fontSize = 13.sp)
 }
 
 @Composable
@@ -515,14 +551,19 @@ fun SettingsScreen(viewModel: JarvisViewModel, onBack: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             colors = settingsFieldColors()
         )
-        OutlinedTextField(
-            value = model,
-            onValueChange = { model = it },
-            label = { Text(lang.t("मॉडल का नाम", "Model name")) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            colors = settingsFieldColors()
-        )
+        Text(lang.t("AI मॉडल", "AI model"), color = JarvisColors.TextDim, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            state.availableModels.forEach { option ->
+                JarvisFilterChip(
+                    selected = model == option,
+                    onClick = {
+                        model = option
+                        viewModel.setModel(option)
+                    },
+                    label = option
+                )
+            }
+        }
         OutlinedTextField(
             value = token,
             onValueChange = { token = it },
@@ -547,6 +588,15 @@ fun SettingsScreen(viewModel: JarvisViewModel, onBack: () -> Unit) {
         ) {
             Text(lang.t("सेव करें", "Save"))
         }
+
+        Button(
+            onClick = viewModel::testConnection,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = JarvisColors.Dim)
+        ) {
+            Text(lang.t("कनेक्शन जाँचें", "Test connection"))
+        }
+        ConnectionStatusText(state = state)
 
         TextButton(
             onClick = viewModel::clearChat,

@@ -72,6 +72,19 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Release APK for installation. It is signed with the debug key unless the
+      # JARVIS_KEYSTORE_* variables are provided (see app/build.gradle.kts).
+      - name: Build release APK
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hindi-Jarvis-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: Publish GitHub Release
     needs: build
@@ -93,6 +106,12 @@ jobs:
           name: Hindi-Jarvis-APK
           path: release-assets
 
+      - name: Download release APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Hindi-Jarvis-Release-APK
+          path: release-assets
+
       - name: Determine release tag from versionName
         run: |
           VERSION_NAME="$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)"
@@ -109,18 +128,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           APK="release-assets/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "::error::$APK is missing from the downloaded artifact"
-            exit 1
-          fi
+          RELEASE_APK="release-assets/app-release.apk"
+          for f in "$APK" "$RELEASE_APK"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f is missing from the downloaded artifacts"
+              exit 1
+            fi
+          done
 
           if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
             # Release already exists for this tag: replace its APK instead of creating a duplicate.
             echo "Release $RELEASE_TAG already exists; updating APK asset."
-            gh release upload "$RELEASE_TAG" "$APK" --clobber
+            gh release upload "$RELEASE_TAG" "$APK" "$RELEASE_APK" --clobber
           else
             echo "Creating release $RELEASE_TAG."
-            gh release create "$RELEASE_TAG" "$APK" \
+            gh release create "$RELEASE_TAG" "$APK" "$RELEASE_APK" \
               --title "Hindi Jarvis AI $RELEASE_TAG" \
               --target "$GITHUB_SHA" \
               --generate-notes

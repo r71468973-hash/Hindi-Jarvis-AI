@@ -1,25 +1,28 @@
 package com.agentic91.hindijarvis.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.agentic91.hindijarvis.AppLanguage
 
 /**
- * Stores user preferences in private SharedPreferences.
+ * Settings are stored in EncryptedSharedPreferences (AES-256 keys held in the Android Keystore).
+ * The backend access token is a secret, so it lives only in this encrypted store.
  *
- * No provider API key is ever stored here. The app only knows the URL of YOUR backend.
- * The optional client token is a shared secret you choose for your backend; it is
- * entered by the user at runtime and is never bundled into the APK.
+ * No AI provider API key is ever stored on the device. The app only knows the URL of YOUR
+ * backend and the access token that backend checks.
  */
 class SettingsStore(context: Context) {
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences = openSecurePrefs(context)
 
     var backendUrl: String
-        get() = prefs.getString(KEY_BACKEND_URL, "") ?: ""
+        get() = prefs.getString(KEY_BACKEND_URL, DEFAULT_BACKEND_URL) ?: DEFAULT_BACKEND_URL
         set(value) = prefs.edit().putString(KEY_BACKEND_URL, value).apply()
 
     var model: String
-        get() = prefs.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
+        get() = prefs.getString(KEY_MODEL, DEFAULT_MODEL)?.takeIf { it in SUPPORTED_MODELS } ?: DEFAULT_MODEL
         set(value) = prefs.edit().putString(KEY_MODEL, value).apply()
 
     var clientToken: String
@@ -31,11 +34,55 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_LANGUAGE, value.code).apply()
 
     companion object {
-        private const val PREFS_NAME = "hindi_jarvis_settings"
+        /** Public URL of the deployed Cloudflare Worker. Not a secret. */
+        const val DEFAULT_BACKEND_URL = "https://hindi-jarvis-ai.r71468973.workers.dev"
+        const val DEFAULT_MODEL = "gpt-4o-mini"
+        val SUPPORTED_MODELS = listOf("gpt-4o-mini", "gemini-2.5-flash")
+
+        private const val SECURE_PREFS = "hindi_jarvis_secure"
+        private const val LEGACY_PREFS = "hindi_jarvis_settings"
         private const val KEY_BACKEND_URL = "backend_url"
         private const val KEY_MODEL = "model"
         private const val KEY_CLIENT_TOKEN = "client_token"
         private const val KEY_LANGUAGE = "language"
-        const val DEFAULT_MODEL = "gpt-4o-mini"
+
+        private fun createSecure(context: Context): SharedPreferences {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                context,
+                SECURE_PREFS,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        private fun openSecurePrefs(context: Context): SharedPreferences {
+            val secure = try {
+                createSecure(context)
+            } catch (e: Exception) {
+                // The Keystore entry can become unusable (for example after a restore).
+                // Reset the encrypted file and create it again. The user re-enters the token.
+                context.deleteSharedPreferences(SECURE_PREFS)
+                createSecure(context)
+            }
+            migrateLegacy(context, secure)
+            return secure
+        }
+
+        /** Moves values from the old plain-text store into the encrypted store, then deletes the old file. */
+        private fun migrateLegacy(context: Context, secure: SharedPreferences) {
+            val legacy = context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE)
+            if (legacy.all.isEmpty()) return
+            val editor = secure.edit()
+            for (key in listOf(KEY_BACKEND_URL, KEY_MODEL, KEY_CLIENT_TOKEN, KEY_LANGUAGE)) {
+                val value = legacy.getString(key, null)
+                if (value != null && !secure.contains(key)) editor.putString(key, value)
+            }
+            editor.apply()
+            context.deleteSharedPreferences(LEGACY_PREFS)
+        }
     }
 }

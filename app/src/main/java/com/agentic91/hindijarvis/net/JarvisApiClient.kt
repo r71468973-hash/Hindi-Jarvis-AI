@@ -13,101 +13,154 @@ import java.net.URL
 /** Error with a message that can be shown directly to the user. */
 class JarvisApiException(message: String) : Exception(message)
 
+/** A model the backend has enabled, as returned by GET /api/models. */
+data class BackendModel(val id: String, val provider: String)
+
 /**
- * Client for YOUR backend (see BACKEND_SETUP.md). It speaks the OpenAI-compatible
- * chat format: POST {base}/v1/chat/completions.
+ * Client for the Hindi Jarvis Cloudflare Worker (see cloud/src/worker.js).
  *
- * The app never talks to an AI provider directly and holds no provider API key.
+ * Routes used by the app:
+ *   GET  /health               no auth; checks the server is up
+ *   GET  /api/models           Bearer token; lists enabled models
+ *   POST /v1/chat/completions  Bearer token; OpenAI-compatible chat
+ *
+ * The app never talks to OpenAI or Gemini directly and holds no provider API key.
  */
 class JarvisApiClient {
 
-    /** history: list of (role, content) pairs, oldest first. Roles are "user" or "assistant". */
+    /** GET /health. Succeeds only if the server answers with ok=true. */
+    suspend fun health(baseUrl: String): Result<Unit> = safe {
+        val (status, body) = request("GET", baseUrl, "/health", token = "", body = null)
+        if (status !in 200..299) throw errorFor(status, body)
+        val ok = runCatching { JSONObject(body).optBoolean("ok", false) }.getOrDefault(false)
+        if (!ok) throw JarvisApiException("सर्वर ने सही स्थिति नहीं दी। (Unexpected health response)")
+        Unit
+    }
+
+    /** GET /api/models. Needs the access token. */
+    suspend fun models(baseUrl: String, token: String): Result<List<BackendModel>> = safe {
+        val (status, body) = request("GET", baseUrl, "/api/models", token, body = null)
+        if (status !in 200..299) throw errorFor(status, body)
+        val list: JSONArray = try {
+            JSONObject(body).getJSONArray("models")
+        } catch (e: JSONException) {
+            throw JarvisApiException("मॉडल सूची समझ नहीं आई। (Unreadable model list)")
+        }
+        (0 until list.length()).map { i ->
+            val item = list.getJSONObject(i)
+            BackendModel(item.getString("id"), item.optString("provider"))
+        }
+    }
+
+    /** history: (role, content) pairs, oldest first. Roles are "user" or "assistant". */
     suspend fun chat(
         backendUrl: String,
         clientToken: String,
         model: String,
         history: List<Pair<String, String>>
-    ): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            Result.success(callChat(backendUrl, clientToken, model, history))
-        } catch (e: JarvisApiException) {
-            Result.failure(e)
-        } catch (e: SocketTimeoutException) {
-            Result.failure(JarvisApiException("AI सर्वर का जवाब समय पर नहीं आया। फिर से प्रयास करें।"))
-        } catch (e: IOException) {
-            Result.failure(JarvisApiException("नेटवर्क त्रुटि: बैकएंड से कनेक्ट नहीं हो सका। इंटरनेट और URL जाँचें।"))
-        }
-    }
-
-    private fun callChat(
-        backendUrl: String,
-        clientToken: String,
-        model: String,
-        history: List<Pair<String, String>>
-    ): String {
-        val url = try {
-            URL(backendUrl.trimEnd('/') + "/v1/chat/completions")
-        } catch (e: Exception) {
-            throw JarvisApiException("बैकएंड URL गलत है।")
-        }
-        if (!url.protocol.equals("https", ignoreCase = true)) {
-            throw JarvisApiException("केवल HTTPS बैकएंड URL मान्य है।")
-        }
-
+    ): Result<String> = safe {
         val messages = JSONArray()
         history.forEach { (role, content) ->
             messages.put(JSONObject().put("role", role).put("content", content))
         }
-        val body = JSONObject()
+        val payload = JSONObject()
             .put("model", model)
             .put("temperature", 0.6)
             .put("max_tokens", 400)
             .put("messages", messages)
             .toString()
 
+        val (status, body) = request("POST", backendUrl, "/v1/chat/completions", clientToken, payload)
+        if (status !in 200..299) throw errorFor(status, body)
+
+        val content = try {
+            JSONObject(body)
+                .getJSONArray("choices")
+                .getJSONObject(0)
+                .getJSONObject("message")
+                .getString("content")
+                .trim()
+        } catch (e: JSONException) {
+            throw JarvisApiException("सर्वर का जवाब समझ नहीं आया। (Unreadable reply)")
+        }
+        if (content.isEmpty()) throw JarvisApiException("AI से खाली जवाब मिला। (Empty reply)")
+        content
+    }
+
+    /** Sends one HTTP request to the backend and returns (status, body). Never sends a token over plain HTTP. */
+    private suspend fun request(
+        method: String,
+        baseUrl: String,
+        path: String,
+        token: String,
+        body: String?
+    ): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val url = try {
+            URL(baseUrl.trim().trimEnd('/') + path)
+        } catch (e: Exception) {
+            throw JarvisApiException("बैकएंड URL गलत है। (Invalid backend URL)")
+        }
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            throw JarvisApiException("केवल HTTPS बैकएंड URL मान्य है। (HTTPS only)")
+        }
+
         val conn = url.openConnection() as HttpURLConnection
         try {
-            conn.requestMethod = "POST"
+            conn.requestMethod = method
             conn.connectTimeout = 10_000
             conn.readTimeout = 60_000
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setRequestProperty("Accept", "application/json")
-            if (clientToken.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $clientToken")
+            if (token.isNotBlank()) {
+                conn.setRequestProperty("Authorization", "Bearer $token")
             }
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val responseText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
-            when {
-                code in 200..299 -> Unit
-                code == 401 || code == 403 ->
-                    throw JarvisApiException("बैकएंड ऑथेंटिकेशन विफल। Settings में टोकन जाँचें।")
-                code == 429 ->
-                    throw JarvisApiException("बहुत अधिक अनुरोध। थोड़ी देर बाद प्रयास करें।")
-                code >= 500 ->
-                    throw JarvisApiException("बैकएंड में त्रुटि ($code)। बैकएंड लॉग देखें।")
-                else ->
-                    throw JarvisApiException("अनुरोध विफल रहा ($code)।")
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
-
-            return try {
-                val content = JSONObject(responseText)
-                    .getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-                    .trim()
-                if (content.isEmpty()) throw JarvisApiException("AI से खाली जवाब मिला।")
-                content
-            } catch (e: JSONException) {
-                throw JarvisApiException("सर्वर का जवाब समझ नहीं आया।")
-            }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            status to text
         } finally {
             conn.disconnect()
         }
+    }
+
+    /**
+     * Maps the Worker's error code (error.code in its JSON body) to a clear message.
+     * The raw provider body is never shown: the Worker never sends one.
+     */
+    private fun errorFor(status: Int, body: String): JarvisApiException {
+        val code = runCatching { JSONObject(body).getJSONObject("error").getString("code") }.getOrNull()
+        val message = when (code) {
+            "unauthorized" -> "एक्सेस टोकन गलत है। Settings में टोकन जाँचें। (Invalid access token)"
+            "server_misconfigured" -> "सर्वर पर टोकन सेट नहीं है। (Server token not configured)"
+            "model_not_allowed" -> "यह मॉडल सर्वर पर सक्षम नहीं है। दूसरा मॉडल चुनें। (Model not enabled)"
+            "provider_not_configured" -> "इस AI मॉडल की key सर्वर पर सेट नहीं है। (Provider key missing on server)"
+            "rate_limited", "provider_rate_limited" -> "बहुत अधिक अनुरोध। एक मिनट बाद प्रयास करें। (Rate limited)"
+            "upstream_timeout" -> "AI सर्वर का जवाब समय पर नहीं आया। फिर से प्रयास करें। (Timed out)"
+            "upstream_unreachable", "provider_error", "empty_reply" ->
+                "AI सेवा अभी उपलब्ध नहीं है। बाद में प्रयास करें। (AI provider unavailable)"
+            "invalid_messages", "invalid_body", "invalid_json" -> "अनुरोध का फ़ॉर्मेट गलत है। (Bad request)"
+            else -> when (status) {
+                401, 403 -> "एक्सेस टोकन गलत है। Settings में टोकन जाँचें। (Invalid access token)"
+                404 -> "बैकएंड रूट नहीं मिला। URL जाँचें। (Route not found)"
+                429 -> "बहुत अधिक अनुरोध। एक मिनट बाद प्रयास करें। (Rate limited)"
+                in 500..599 -> "सर्वर में त्रुटि ($status)। (Server error)"
+                else -> "अनुरोध विफल रहा ($status)। (Request failed)"
+            }
+        }
+        return JarvisApiException(message)
+    }
+
+    private suspend fun <T> safe(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: JarvisApiException) {
+        Result.failure(e)
+    } catch (e: SocketTimeoutException) {
+        Result.failure(JarvisApiException("बैकएंड का जवाब समय पर नहीं आया। (Timed out)"))
+    } catch (e: IOException) {
+        Result.failure(JarvisApiException("नेटवर्क त्रुटि: बैकएंड से कनेक्ट नहीं हो सका। (Network error)"))
     }
 }
