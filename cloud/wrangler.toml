@@ -1,6 +1,6 @@
 # Cloudflare Worker config for Hindi Jarvis AI.
 # This file holds NO secrets. Set secrets with `wrangler secret put` (see cloud/README.md).
-name = "hindi-jarvis-cloud"
+name = "hindi-jarvis-ai"
 main = "src/worker.js"
 compatibility_date = "2025-09-01"
 

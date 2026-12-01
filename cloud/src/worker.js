@@ -337,9 +337,18 @@ const API_ROUTES = {
 async function route(request, env, url) {
   const path = url.pathname;
 
+  // Root: a small index so opening the bare URL shows the service instead of a 404.
+  if (path === '/') {
+    if (request.method !== 'GET') return methodNotAllowed();
+    return json({
+      ok: true,
+      service: 'hindi-jarvis-ai',
+      endpoints: ['GET /health', 'GET /api/models', 'POST /api/chat', 'POST /api/voice', 'POST /v1/chat/completions', 'GET /admin']
+    });
+  }
   if (path === '/health') {
     if (request.method !== 'GET') return methodNotAllowed();
-    return json({ ok: true, service: 'hindi-jarvis-cloud', time: new Date().toISOString() });
+    return json({ ok: true, service: 'hindi-jarvis-ai', time: new Date().toISOString() });
   }
   if (path === '/admin') {
     if (request.method !== 'GET') return methodNotAllowed();

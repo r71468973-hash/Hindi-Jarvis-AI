@@ -2,7 +2,7 @@
 # it that this is a Worker (not a static Pages site) and where the Worker entry point is.
 # The Worker code stays in cloud/src/worker.js. This file holds NO secrets.
 # Set secrets with `npx wrangler secret put <NAME>` (see cloud/README.md).
-name = "hindi-jarvis-cloud"
+name = "hindi-jarvis-ai"
 main = "cloud/src/worker.js"
 compatibility_date = "2025-09-01"
 

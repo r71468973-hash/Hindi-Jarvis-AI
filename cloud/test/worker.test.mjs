@@ -62,6 +62,14 @@ test('health is public and reveals no secrets', async () => {
   for (const secret of Object.values(KEYS)) assert.ok(!r.text.includes(secret));
 });
 
+test('root path returns a JSON index with the service name, not a 404', async () => {
+  const r = await call(request('/', { method: 'GET', token: null }));
+  assert.equal(r.status, 200);
+  assert.equal(r.data.service, 'hindi-jarvis-ai');
+  assert.ok(r.data.endpoints.includes('POST /api/chat'));
+  for (const secret of Object.values(KEYS)) assert.ok(!r.text.includes(secret));
+});
+
 test('protected routes reject a missing or wrong token', async () => {
   const none = await call(request('/api/chat', { token: null, body: chatBody() }));
   assert.equal(none.status, 401);
