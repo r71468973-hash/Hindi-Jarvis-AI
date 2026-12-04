@@ -32,6 +32,7 @@ import {
   MAX_OUTPUT_TOKENS
 } from './providers.js';
 import { ttsConfigured, validateTtsText, resolveVoice, synthesizeSpeech } from './tts.js';
+import { splitList } from './providers.js';
 import { ADMIN_HTML } from './admin.js';
 
 const MAX_BODY_BYTES = 32 * 1024;
@@ -209,7 +210,7 @@ async function handleModels(request, env) {
     models,
     auto: { id: 'auto', available: chain.length > 0, order: chain },
     providers,
-    tts: { configured: ttsConfigured(env) }
+    tts: { configured: ttsConfigured(env), voices: splitList(env.FISH_AUDIO_VOICE_IDS) }
   });
 }
 

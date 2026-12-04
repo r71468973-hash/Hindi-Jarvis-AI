@@ -482,7 +482,7 @@ test('GET /api/models reports auto routing, provider status and TTS status witho
   assert.equal(r.data.models[0].provider, 'groq');
   assert.deepEqual(r.data.auto, { id: 'auto', available: true, order: ['groq', 'openai', 'gemini'] });
   assert.deepEqual(r.data.providers, { groq: true, openai: true, gemini: true });
-  assert.deepEqual(r.data.tts, { configured: true });
+  assert.deepEqual(r.data.tts, { configured: true, voices: ['voice-deep-male', 'voice-hindi-2'] });
   assertNoSecrets(r.text);
 });
 
