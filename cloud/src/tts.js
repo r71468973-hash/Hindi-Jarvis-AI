@@ -55,7 +55,7 @@ export async function synthesizeSpeech(env, { text, voiceId }) {
     headers: {
       Authorization: `Bearer ${env.FISH_AUDIO_API_KEY}`,
       'Content-Type': 'application/json',
-      model: env.FISH_AUDIO_MODEL || 's1'
+      model: env.FISH_AUDIO_MODEL || 's3-pro-free'
     },
     body: JSON.stringify({
       text,

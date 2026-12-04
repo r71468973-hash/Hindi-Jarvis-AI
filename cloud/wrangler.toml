@@ -19,6 +19,6 @@ GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
 # Fish Audio voices the app may use. Voice model IDs are filled in by the operator later.
 # Leave empty until a voice ID is chosen; /api/tts then returns 503 tts_not_configured.
 FISH_AUDIO_VOICE_IDS = ""
-FISH_AUDIO_MODEL = "s1"
+FISH_AUDIO_MODEL = "s3-pro-free"
 # Requests per minute per client IP (best-effort, see worker.js).
 RATE_LIMIT_PER_MINUTE = "30"
