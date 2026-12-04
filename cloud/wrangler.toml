@@ -5,10 +5,20 @@ main = "src/worker.js"
 compatibility_date = "2025-09-01"
 
 [vars]
-# Model used when the app does not send one.
-DEFAULT_MODEL = "gpt-4o-mini"
+# "auto" tries Groq, then OpenAI, then Gemini (only providers that have a key).
+DEFAULT_MODEL = "auto"
 # Models the app may request. Provider model IDs change over time: verify them
-# against the OpenAI and Gemini docs before deploying.
-ALLOWED_MODELS = "gpt-4o-mini,gemini-2.5-flash"
+# against the Groq, OpenAI and Gemini docs before deploying.
+ALLOWED_MODELS = "llama-3.3-70b-versatile,llama-3.1-8b-instant,gpt-4o-mini,gemini-2.5-flash"
+# Which models are served by Groq (everything else in ALLOWED_MODELS goes to OpenAI or Gemini).
+GROQ_MODELS = "llama-3.3-70b-versatile,llama-3.1-8b-instant"
+# Default model used by "auto" for each provider. Must also be in ALLOWED_MODELS.
+GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+# Fish Audio voices the app may use. Voice model IDs are filled in by the operator later.
+# Leave empty until a voice ID is chosen; /api/tts then returns 503 tts_not_configured.
+FISH_AUDIO_VOICE_IDS = ""
+FISH_AUDIO_MODEL = "s1"
 # Requests per minute per client IP (best-effort, see worker.js).
 RATE_LIMIT_PER_MINUTE = "30"

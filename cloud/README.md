@@ -135,3 +135,35 @@ Model IDs change over time. Check the provider docs before you deploy.
 | `503 provider_not_configured` | Set that provider's key with `wrangler secret put`. |
 | `429 provider_rate_limited` | The provider quota is used up. Check its billing and limits. |
 | `502 provider_error` | Check the Worker logs in the Cloudflare dashboard (Workers > your Worker > Logs). |
+
+## Groq, fallback, streaming and TTS (Stage 1)
+
+**Secrets (never in git or the app).** Run these in `cloud/`. Each command asks for the value
+at the prompt, so the key is not typed into chat or saved in a file:
+
+```bash
+npx wrangler secret put GROQ_API_KEY          # Groq free tier key
+npx wrangler secret put OPENAI_API_KEY        # optional
+npx wrangler secret put GEMINI_API_KEY        # optional
+npx wrangler secret put FISH_AUDIO_API_KEY    # optional; /api/tts only
+```
+
+**Routing.** `model: "auto"` (the default) tries Groq, then OpenAI, then Gemini. Only providers
+with a key are used. Fallback happens only for provider failures (timeout, network, 429,
+5xx, rejected key, empty reply). Bad input never falls back. A specific model never falls back.
+
+**New endpoints.**
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/chat/stream` | Streams the reply as SSE: `delta` events `{text}`, then `done` `{model, provider, fallbackUsed}`, or an `error` event. |
+| POST | `/api/tts` | Returns `audio/mpeg` from Fish Audio. Body `{text, voice_id?, format?}`. Voices come from `FISH_AUDIO_VOICE_IDS`. |
+
+`/api/chat` also accepts `tools` (function definitions) and returns `tool_calls`. Tools are
+not supported on Gemini or on the stream endpoint.
+
+**Tests.** No real calls are made. Every upstream call is mocked.
+
+```bash
+node --test test/worker.test.mjs test/stage1.test.mjs
+```

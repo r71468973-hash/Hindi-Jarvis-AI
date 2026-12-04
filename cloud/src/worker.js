@@ -1,27 +1,47 @@
 /**
  * Hindi Jarvis AI - Cloudflare Worker backend.
  *
- * Dependency-free ES module. All secrets come from Worker secrets/bindings:
+ * Dependency-free ES modules. All secrets come from Worker secrets/bindings:
  *   JARVIS_ACCESS_TOKEN  (required)  shared secret the Android app sends as Bearer token
+ *   GROQ_API_KEY         (optional)  enables Groq models (free tier)
  *   OPENAI_API_KEY       (optional)  enables OpenAI models
  *   GEMINI_API_KEY       (optional)  enables Gemini models
+ *   FISH_AUDIO_API_KEY   (optional)  enables /api/tts (Fish Audio voices)
  *
  * Endpoints
  *   GET  /health                  public liveness check (no secrets, no provider details)
- *   GET  /api/models              list enabled models           (auth)
- *   POST /api/chat                text chat                     (auth)
- *   POST /api/voice               voice request (transcript)    (auth)
+ *   GET  /api/models              enabled models, auto-routing and TTS status   (auth)
+ *   POST /api/chat                text chat, optional tools                     (auth)
+ *   POST /api/chat/stream         text chat, streamed as Server-Sent Events     (auth)
+ *   POST /api/voice               voice request (transcript)                    (auth)
+ *   POST /api/tts                 speech audio (audio/mpeg) via Fish Audio      (auth)
  *   POST /v1/chat/completions     OpenAI-compatible; used by the current Android app (auth)
  *   GET  /admin                   mobile admin/test page (contains no secrets)
  */
+import { HttpError, json, fail, html, methodNotAllowed } from './http.js';
+import {
+  PROVIDER_ORDER,
+  allowedModels,
+  providerFor,
+  hasKey,
+  autoCandidates,
+  resolveRoute,
+  runCompletion,
+  streamCompletion,
+  DEFAULT_TEMPERATURE,
+  MAX_OUTPUT_TOKENS
+} from './providers.js';
+import { ttsConfigured, validateTtsText, resolveVoice, synthesizeSpeech } from './tts.js';
+import { ADMIN_HTML } from './admin.js';
 
 const MAX_BODY_BYTES = 32 * 1024;
 const MAX_MESSAGES = 20;
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_TRANSCRIPT_CHARS = 1000;
-const MAX_OUTPUT_TOKENS = 500;
-const DEFAULT_TEMPERATURE = 0.6;
-const UPSTREAM_TIMEOUT_MS = 25000;
+const MAX_TOOLS = 16;
+const MAX_TOOL_CALLS_PER_MESSAGE = 16;
+const MAX_TOOL_SCHEMA_CHARS = 4000;
+const TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 30;
 
 const encoder = new TextEncoder();
@@ -30,43 +50,6 @@ const encoder = new TextEncoder();
 // first line of defence only. For strict limits, bind a Cloudflare Rate Limiting
 // binding or a Durable Object (see cloud/README.md).
 const rateBuckets = new Map();
-
-class HttpError extends Error {
-  constructor(status, code, message) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    }
-  });
-}
-
-function fail(status, code, message) {
-  return json({ error: { code, message } }, status);
-}
-
-function html(body) {
-  return new Response(body, {
-    status: 200,
-    headers: {
-      'Content-Type': 'text/html; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Content-Security-Policy': "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'"
-    }
-  });
-}
-
-function methodNotAllowed() {
-  return fail(405, 'method_not_allowed', 'Method not allowed for this endpoint.');
-}
 
 /** Constant-time string comparison so the token cannot be guessed by timing. */
 function safeEqual(a, b) {
@@ -126,18 +109,49 @@ async function readJson(request) {
   return data;
 }
 
+const invalidMessage = () =>
+  new HttpError(400, 'invalid_messages', 'Each message needs a valid role, text content, and tool fields.');
+
+/** Validates one tool call that an assistant message is replaying (from an earlier model turn). */
+function normalizeToolCalls(list) {
+  if (!Array.isArray(list) || list.length > MAX_TOOL_CALLS_PER_MESSAGE) throw invalidMessage();
+  return list.map((tc) => {
+    if (!tc || typeof tc !== 'object') throw invalidMessage();
+    if (typeof tc.id !== 'string' || !tc.id || tc.id.length > 100) throw invalidMessage();
+    if (typeof tc.name !== 'string' || !TOOL_NAME_PATTERN.test(tc.name)) throw invalidMessage();
+    if (typeof tc.arguments !== 'string' || tc.arguments.length > MAX_TOOL_SCHEMA_CHARS) throw invalidMessage();
+    return { id: tc.id, name: tc.name, arguments: tc.arguments };
+  });
+}
+
+function normalizeMessage(m) {
+  if (!m || typeof m !== 'object') throw invalidMessage();
+
+  if (m.role === 'tool') {
+    if (typeof m.tool_call_id !== 'string' || !m.tool_call_id || m.tool_call_id.length > 100) throw invalidMessage();
+    if (typeof m.content !== 'string') throw invalidMessage();
+    return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content.slice(0, MAX_MESSAGE_CHARS) };
+  }
+
+  // "system" is rejected on purpose: the server owns the system prompt.
+  if (m.role !== 'user' && m.role !== 'assistant') throw invalidMessage();
+  if (m.content !== undefined && m.content !== null && typeof m.content !== 'string') throw invalidMessage();
+
+  const content = typeof m.content === 'string' ? m.content : '';
+  const toolCalls = m.role === 'assistant' && m.tool_calls !== undefined ? normalizeToolCalls(m.tool_calls) : [];
+  if (!content.trim() && toolCalls.length === 0) throw invalidMessage();
+
+  const out = { role: m.role, content: content.slice(0, MAX_MESSAGE_CHARS) };
+  if (toolCalls.length) out.tool_calls = toolCalls;
+  return out;
+}
+
 /** Strict validation for the messages sent to the model. */
 function normalizeMessages(list) {
   if (!Array.isArray(list) || list.length === 0) {
     throw new HttpError(400, 'invalid_messages', 'messages must be a non-empty array.');
   }
-  const cleaned = list.slice(-MAX_MESSAGES).map((m) => {
-    // "system" is rejected on purpose: the server owns the system prompt.
-    if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string' || !m.content.trim()) {
-      throw new HttpError(400, 'invalid_messages', 'Each message needs role "user" or "assistant" and non-empty text content.');
-    }
-    return { role: m.role, content: m.content.slice(0, MAX_MESSAGE_CHARS) };
-  });
+  const cleaned = list.slice(-MAX_MESSAGES).map(normalizeMessage);
   if (!cleaned.some((m) => m.role === 'user')) {
     throw new HttpError(400, 'invalid_messages', 'messages must include at least one user message.');
   }
@@ -153,147 +167,122 @@ function normalizeHistory(list) {
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_MESSAGE_CHARS) }));
 }
 
-function allowedModels(env) {
-  return (env.ALLOWED_MODELS || 'gpt-4o-mini')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+/** Validates OpenAI-style function tools. Only "function" tools are accepted. */
+function normalizeTools(list) {
+  if (list === undefined || list === null) return [];
+  const bad = () => new HttpError(400, 'invalid_tools', 'tools must be an array of at most 16 function definitions.');
+  if (!Array.isArray(list) || list.length > MAX_TOOLS) throw bad();
+  return list.map((t) => {
+    const fn = t && t.type === 'function' ? t.function : null;
+    if (!fn || typeof fn.name !== 'string' || !TOOL_NAME_PATTERN.test(fn.name)) throw bad();
+    if (fn.description !== undefined && (typeof fn.description !== 'string' || fn.description.length > 500)) throw bad();
+    if (!fn.parameters || typeof fn.parameters !== 'object' || Array.isArray(fn.parameters)) throw bad();
+    if (JSON.stringify(fn.parameters).length > MAX_TOOL_SCHEMA_CHARS) throw bad();
+    const out = { name: fn.name, parameters: fn.parameters };
+    if (fn.description) out.description = fn.description;
+    return { type: 'function', function: out };
+  });
 }
 
-function providerFor(model) {
-  return model.startsWith('gemini') ? 'gemini' : 'openai';
-}
-
-function resolveModel(env, requested) {
-  const allowed = allowedModels(env);
-  const model = typeof requested === 'string' && requested.trim() ? requested.trim() : env.DEFAULT_MODEL || allowed[0];
-  if (!allowed.includes(model)) {
-    throw new HttpError(400, 'model_not_allowed', 'This model is not enabled on the server. See GET /api/models.');
-  }
-  return { model, provider: providerFor(model) };
-}
-
-function systemPrompt(language) {
-  const langRule = language === 'en'
-    ? 'Reply in English.'
-    : language === 'hi'
-      ? 'Reply in Hindi (Devanagari script).'
-      : 'Reply in the same language the user writes in (Hindi or English).';
-  return [
-    'You are Jarvis, a helpful, concise personal assistant.',
-    langRule,
-    'Keep answers short and clear so they can be read aloud.',
-    'If you are unsure about a fact, say so instead of guessing.',
-    'Never ask for or reveal passwords, API keys or other secrets.'
-  ].join(' ');
-}
-
-async function upstreamJson(url, init, provider) {
-  let res;
-  try {
-    res = await fetch(url, { ...init, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
-  } catch (err) {
-    const timedOut = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
-    console.error(JSON.stringify({ event: 'upstream_error', provider, reason: timedOut ? 'timeout' : 'network' }));
-    throw timedOut
-      ? new HttpError(504, 'upstream_timeout', 'The AI provider did not respond in time. Try again.')
-      : new HttpError(502, 'upstream_unreachable', 'Could not reach the AI provider. Try again.');
-  }
-  if (!res.ok) {
-    // Log only the status. Never forward the provider's body: it can echo request data.
-    console.error(JSON.stringify({ event: 'upstream_status', provider, status: res.status }));
-    if (res.status === 429) {
-      throw new HttpError(429, 'provider_rate_limited', 'The AI provider rate limit was reached. Try later.');
-    }
-    throw new HttpError(502, 'provider_error', 'The AI provider returned an error.');
-  }
-  try {
-    return await res.json();
-  } catch {
-    throw new HttpError(502, 'provider_error', 'The AI provider returned an unreadable response.');
-  }
-}
-
-async function callOpenAI(env, model, messages, language, opts) {
-  if (!env.OPENAI_API_KEY) {
-    throw new HttpError(503, 'provider_not_configured', 'OPENAI_API_KEY is not set on the server.');
-  }
-  const base = (env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const data = await upstreamJson(`${base}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      model,
-      temperature: opts.temperature,
-      max_tokens: opts.maxTokens,
-      messages: [{ role: 'system', content: systemPrompt(language) }, ...messages]
-    })
-  }, 'openai');
-  const reply = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-  return typeof reply === 'string' ? reply.trim() : '';
-}
-
-async function callGemini(env, model, messages, language, opts) {
-  if (!env.GEMINI_API_KEY) {
-    throw new HttpError(503, 'provider_not_configured', 'GEMINI_API_KEY is not set on the server.');
-  }
-  const base = (env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
-  // The key goes in a header, not the URL, so it cannot end up in logs or error output.
-  const data = await upstreamJson(`${base}/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST',
-    headers: {
-      'x-goog-api-key': env.GEMINI_API_KEY,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt(language) }] },
-      contents: messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }]
-      })),
-      generationConfig: {
-        temperature: opts.temperature,
-        maxOutputTokens: opts.maxTokens
-      }
-    })
-  }, 'gemini');
-  const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
-  const reply = Array.isArray(parts) ? parts.map((p) => (p && p.text) || '').join('') : '';
-  return reply.trim();
-}
-
-async function generateReply(env, model, provider, messages, language, opts = {}) {
-  const options = {
-    temperature: opts.temperature ?? DEFAULT_TEMPERATURE,
-    maxTokens: Math.min(opts.maxTokens || MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
-  };
-  const reply = provider === 'gemini'
-    ? await callGemini(env, model, messages, language, options)
-    : await callOpenAI(env, model, messages, language, options);
-  if (!reply) {
-    throw new HttpError(502, 'empty_reply', 'The AI returned an empty reply. Try rephrasing.');
-  }
-  return reply;
+function messagesNeedTools(messages) {
+  return messages.some((m) => m.role === 'tool' || (m.tool_calls && m.tool_calls.length > 0));
 }
 
 function languageOf(value) {
   return value === 'en' || value === 'hi' ? value : undefined;
 }
 
+/** Response body for the Jarvis chat endpoints. Extra fields appear only when they apply. */
+function chatResult(route, result) {
+  const out = { model: result.model, provider: result.provider, reply: result.reply };
+  if (result.toolCalls.length) out.tool_calls = result.toolCalls;
+  if (route.mode === 'auto') out.fallbackUsed = result.fallbackUsed;
+  return out;
+}
+
 async function handleModels(request, env) {
-  const models = allowedModels(env).map((id) => ({ id, provider: providerFor(id) }));
-  return json({ default: env.DEFAULT_MODEL || models[0].id, models });
+  const models = allowedModels(env).map((id) => ({ id, provider: providerFor(id, env) }));
+  const providers = Object.fromEntries(PROVIDER_ORDER.map((p) => [p, hasKey(p, env)]));
+  const chain = autoCandidates(env).map((c) => c.provider);
+  return json({
+    default: env.DEFAULT_MODEL || models[0]?.id || 'auto',
+    models,
+    auto: { id: 'auto', available: chain.length > 0, order: chain },
+    providers,
+    tts: { configured: ttsConfigured(env) }
+  });
 }
 
 async function handleChat(request, env) {
   const body = await readJson(request);
-  const { model, provider } = resolveModel(env, body.model);
   const messages = normalizeMessages(body.messages);
-  const reply = await generateReply(env, model, provider, messages, languageOf(body.language));
-  return json({ model, provider, reply });
+  const tools = normalizeTools(body.tools);
+  const needsTools = tools.length > 0 || messagesNeedTools(messages);
+  const route = resolveRoute(env, body.model, { needsTools });
+  const t = Number(body.temperature);
+  const result = await runCompletion(env, route, messages, languageOf(body.language), {
+    temperature: Number.isFinite(t) ? Math.min(Math.max(t, 0), 1) : DEFAULT_TEMPERATURE,
+    tools
+  });
+  return json(chatResult(route, result));
+}
+
+async function handleChatStream(request, env) {
+  const body = await readJson(request);
+  const messages = normalizeMessages(body.messages);
+  const tools = normalizeTools(body.tools);
+  if (tools.length || messagesNeedTools(messages)) {
+    throw new HttpError(400, 'tools_not_supported_in_stream', 'Tool calling is available on /api/chat only.');
+  }
+  const route = resolveRoute(env, body.model, { needsTools: false });
+  const iterator = streamCompletion(env, route, messages, languageOf(body.language))[Symbol.asyncIterator]();
+
+  // Wait for the first item before answering. Setup errors (bad key, unreachable provider)
+  // then get a normal JSON error response instead of a broken stream.
+  const first = await iterator.next();
+
+  const frame = (event, data) => encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const encodeItem = (item) => (item.type === 'delta'
+    ? frame('delta', { text: item.text })
+    : frame('done', { model: item.model, provider: item.provider, fallbackUsed: item.fallbackUsed }));
+
+  let buffered = first;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        let step;
+        if (buffered) {
+          step = buffered;
+          buffered = null;
+        } else {
+          step = await iterator.next();
+        }
+        if (step.done) {
+          controller.close();
+        } else {
+          controller.enqueue(encodeItem(step.value));
+        }
+      } catch (err) {
+        // The stream has already started, so the error is sent as an event, not as an HTTP status.
+        const code = err instanceof HttpError ? err.code : 'internal_error';
+        const message = err instanceof HttpError ? err.message : 'Internal server error.';
+        controller.enqueue(frame('error', { error: { code, message } }));
+        controller.close();
+      }
+    },
+    cancel() {
+      return iterator.return ? iterator.return() : undefined;
+    }
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no'
+    }
+  });
 }
 
 async function handleVoice(request, env) {
@@ -302,35 +291,47 @@ async function handleVoice(request, env) {
   if (!transcript) {
     throw new HttpError(400, 'invalid_transcript', 'transcript must be non-empty text from on-device speech recognition.');
   }
-  const { model, provider } = resolveModel(env, body.model);
+  const route = resolveRoute(env, body.model, { needsTools: false });
   const history = normalizeHistory(body.history);
   const messages = [...history, { role: 'user', content: transcript }];
-  const reply = await generateReply(env, model, provider, messages, languageOf(body.language));
+  const result = await runCompletion(env, route, messages, languageOf(body.language));
   // "reply" is plain text meant to be spoken by Android TextToSpeech.
-  return json({ model, provider, reply });
+  return json(chatResult(route, result));
 }
 
 async function handleOpenAICompatible(request, env) {
   const body = await readJson(request);
-  const { model, provider } = resolveModel(env, body.model);
   const messages = normalizeMessages(body.messages);
+  const route = resolveRoute(env, body.model, { needsTools: messagesNeedTools(messages) });
   const t = Number(body.temperature);
   const temperature = Number.isFinite(t) ? Math.min(Math.max(t, 0), 1) : DEFAULT_TEMPERATURE;
   const maxTokens = Number(body.max_tokens) || MAX_OUTPUT_TOKENS;
-  const reply = await generateReply(env, model, provider, messages, languageOf(body.language), { temperature, maxTokens });
+  const result = await runCompletion(env, route, messages, languageOf(body.language), { temperature, maxTokens });
   return json({
     id: `jarvis-${crypto.randomUUID()}`,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, message: { role: 'assistant', content: reply }, finish_reason: 'stop' }]
+    model: result.model,
+    choices: [{ index: 0, message: { role: 'assistant', content: result.reply }, finish_reason: 'stop' }]
   });
+}
+
+async function handleTts(request, env) {
+  const body = await readJson(request);
+  const text = validateTtsText(body.text);
+  if (body.format !== undefined && body.format !== 'mp3') {
+    throw new HttpError(400, 'unsupported_format', 'Only format "mp3" is supported.');
+  }
+  const voiceId = resolveVoice(env, body.voice_id);
+  return synthesizeSpeech(env, { text, voiceId });
 }
 
 const API_ROUTES = {
   '/api/models': { method: 'GET', handler: handleModels },
   '/api/chat': { method: 'POST', handler: handleChat },
+  '/api/chat/stream': { method: 'POST', handler: handleChatStream },
   '/api/voice': { method: 'POST', handler: handleVoice },
+  '/api/tts': { method: 'POST', handler: handleTts },
   '/v1/chat/completions': { method: 'POST', handler: handleOpenAICompatible }
 };
 
@@ -381,75 +382,3 @@ export default {
     return response;
   }
 };
-
-// Admin page: plain HTML/JS, no secrets. The access token is typed in by the operator,
-// kept only in the page's memory, and never stored or embedded.
-const ADMIN_HTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hindi Jarvis Cloud - Admin</title>
-<style>
-  :root { color-scheme: dark; }
-  body { margin: 0; font-family: system-ui, sans-serif; background: #040a12; color: #d7ecff; }
-  main { max-width: 640px; margin: 0 auto; padding: 16px; }
-  h1 { color: #7cd4ff; font-size: 20px; letter-spacing: 2px; margin: 8px 0 16px; }
-  label { display: block; font-size: 13px; color: #7fa6c6; margin: 12px 0 4px; }
-  input, textarea { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 10px;
-    border: 1px solid #1b4d7a; background: #0a1826; color: #d7ecff; font-size: 15px; }
-  textarea { min-height: 70px; }
-  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-  button { flex: 1 1 140px; padding: 12px; border-radius: 10px; border: 1px solid #2fa8ff;
-    background: #1b4d7a; color: #d7ecff; font-size: 15px; cursor: pointer; }
-  pre { white-space: pre-wrap; word-break: break-word; background: #0a1826; border: 1px solid #1b4d7a;
-    border-radius: 10px; padding: 12px; min-height: 120px; font-size: 13px; }
-  .hint { font-size: 12px; color: #7fa6c6; }
-</style>
-</head>
-<body>
-<main>
-  <h1>HINDI JARVIS CLOUD</h1>
-  <label for="token">Backend access token (kept in this page only)</label>
-  <input id="token" type="password" autocomplete="off" placeholder="Paste JARVIS_ACCESS_TOKEN">
-  <label for="model">Model (leave empty for default)</label>
-  <input id="model" type="text" autocomplete="off" placeholder="gpt-4o-mini or gemini-2.5-flash">
-  <label for="msg">Test message</label>
-  <textarea id="msg">नमस्ते, आप कैसे हैं?</textarea>
-  <div class="row">
-    <button id="btnHealth">Health</button>
-    <button id="btnModels">Models</button>
-    <button id="btnChat">Test chat</button>
-  </div>
-  <p class="hint">Health needs no token. Models and chat need the token.</p>
-  <pre id="out">Ready.</pre>
-</main>
-<script>
-function $(id) { return document.getElementById(id); }
-function authHeaders() {
-  var t = $('token').value.trim();
-  return t ? { 'Authorization': 'Bearer ' + t } : {};
-}
-function show(title, text) { $('out').textContent = title + '\\n' + text; }
-function call(method, path, body) {
-  var opts = { method: method, headers: authHeaders() };
-  if (body) {
-    opts.headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(body);
-  }
-  show(method + ' ' + path, 'Working...');
-  return fetch(path, opts)
-    .then(function (r) { return r.text().then(function (t) { show(method + ' ' + path + ' -> HTTP ' + r.status, t); }); })
-    .catch(function (e) { show(method + ' ' + path, 'Network error: ' + e.message); });
-}
-$('btnHealth').onclick = function () { call('GET', '/health'); };
-$('btnModels').onclick = function () { call('GET', '/api/models'); };
-$('btnChat').onclick = function () {
-  var body = { messages: [{ role: 'user', content: $('msg').value }] };
-  var m = $('model').value.trim();
-  if (m) body.model = m;
-  call('POST', '/api/chat', body);
-};
-</script>
-</body>
-</html>`;
