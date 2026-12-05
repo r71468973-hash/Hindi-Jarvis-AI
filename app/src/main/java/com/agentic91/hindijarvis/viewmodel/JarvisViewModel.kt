@@ -10,6 +10,7 @@ import com.agentic91.hindijarvis.data.Role
 import com.agentic91.hindijarvis.data.SettingsStore
 import com.agentic91.hindijarvis.logic.LocalCommandProcessor
 import com.agentic91.hindijarvis.net.JarvisApiClient
+import com.agentic91.hindijarvis.net.JarvisApiException
 import com.agentic91.hindijarvis.net.isOnline
 import com.agentic91.hindijarvis.voice.RemotePlayer
 import com.agentic91.hindijarvis.voice.SpeechError
@@ -73,6 +74,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private var aiJob: Job? = null
     private var speakJob: Job? = null
+    /** Set when the server voice cannot work in this session. Device voice is used instead. */
+    private var serverVoiceDisabled = false
 
     private val speech = SpeechInput(application, object : SpeechInput.Listener {
         override fun onStarted() {
@@ -95,8 +98,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onError(error: SpeechError) {
-            _state.update { it.copy(partial = "") }
-            addMessage(Role.ERROR, speechErrorText(error))
+            // One banner, replaced on each failure. Speech errors are never added to the chat history.
+            _state.update { it.copy(partial = "", notice = speechErrorText(error)) }
         }
 
         override fun onStopped() {
@@ -209,8 +212,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startListening() {
+        // One recognizer session at a time: ignore taps while a session is already running.
+        if (_state.value.listening) return
         if (!_state.value.speechAvailable) {
-            addMessage(Role.ERROR, speechErrorText(SpeechError.UNAVAILABLE))
+            _state.update { it.copy(notice = speechErrorText(SpeechError.UNAVAILABLE)) }
             return
         }
         // Stop speaking first so the microphone does not pick up Jarvis's own voice.
@@ -365,6 +370,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      */
     private fun speakReply(text: String, language: AppLanguage) {
         val useServer = settings.speechEngine == SettingsStore.SPEECH_FISH &&
+            !serverVoiceDisabled &&
             settings.backendUrl.isNotBlank() &&
             isOnline(getApplication())
         if (!useServer) {
@@ -382,21 +388,43 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         speakFallback(text, language, tr("ऑडियो चलाया नहीं जा सका।", "Could not play the audio."))
                     }
                 },
-                onFailure = { e -> speakFallback(text, language, e.message.orEmpty()) }
+                onFailure = { e ->
+                    speakFallback(text, language, e.message.orEmpty(), (e as? JarvisApiException)?.code)
+                }
             )
         }
     }
 
-    private fun speakFallback(text: String, language: AppLanguage, reason: String) {
-        _state.update {
-            it.copy(
-                notice = tr(
-                    "सर्वर आवाज़ नहीं चला पाया, डिवाइस आवाज़ में बोल रहा हूँ। $reason",
-                    "Server voice unavailable, using device voice. $reason"
+    private fun speakFallback(text: String, language: AppLanguage, reason: String, code: String? = null) {
+        // Errors that will not fix themselves in this session (missing route, missing voice config)
+        // switch the server voice off. The user is told once, not on every reply.
+        val permanent = code != null && code in PERMANENT_TTS_ERRORS
+        if (permanent && !serverVoiceDisabled) {
+            serverVoiceDisabled = true
+            _state.update {
+                it.copy(
+                    notice = tr(
+                        "सर्वर आवाज़ अभी उपलब्ध नहीं है। जब तक सर्वर अपडेट नहीं होता, डिवाइस आवाज़ इस्तेमाल होगी।",
+                        "Server voice is not available yet. Device voice will be used until the server is updated."
+                    )
                 )
-            )
+            }
+        } else if (!permanent) {
+            _state.update {
+                it.copy(
+                    notice = tr(
+                        "सर्वर आवाज़ नहीं चला पाया, डिवाइस आवाज़ में बोल रहा हूँ। $reason",
+                        "Server voice unavailable, using device voice. $reason"
+                    )
+                )
+            }
         }
         tts.speak(text, language)
+    }
+
+    companion object {
+        /** Server voice error codes that will not clear by retrying in this session. */
+        private val PERMANENT_TTS_ERRORS = setOf("tts_route_missing", "tts_not_configured", "voice_not_allowed", "not_found")
     }
 
     private fun addMessage(role: Role, text: String) {

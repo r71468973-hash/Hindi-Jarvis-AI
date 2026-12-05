@@ -11,7 +11,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 
 /** Error with a message that can be shown directly to the user. */
-class JarvisApiException(message: String) : Exception(message)
+class JarvisApiException(message: String, val code: String? = null) : Exception(message)
 
 /** A model the backend has enabled, as returned by GET /api/models. */
 data class BackendModel(val id: String, val provider: String)
@@ -73,6 +73,13 @@ class JarvisApiClient {
             .apply { if (voiceId.isNotBlank()) put("voice_id", voiceId) }
             .toString()
         val (status, bytes) = requestBytes(baseUrl, "/api/tts", token, payload)
+        if (status == 404) {
+            // The deployed Worker has no /api/tts route. The backend needs the latest deploy.
+            throw JarvisApiException(
+                "सर्वर पर आवाज़ सेवा अभी अपडेट नहीं है। (Server voice route missing)",
+                "tts_route_missing"
+            )
+        }
         if (status !in 200..299) throw errorFor(status, String(bytes, Charsets.UTF_8))
         if (bytes.isEmpty()) throw JarvisApiException("आवाज़ नहीं मिली। (Empty audio)")
         bytes
@@ -216,7 +223,7 @@ class JarvisApiClient {
                 else -> "अनुरोध विफल रहा ($status)। (Request failed)"
             }
         }
-        return JarvisApiException(message)
+        return JarvisApiException(message, code ?: "http_$status")
     }
 
     private suspend fun <T> safe(block: suspend () -> T): Result<T> = try {

@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -31,6 +33,10 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
     }
 
     private var recognizer: SpeechRecognizer? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var language: AppLanguage = AppLanguage.HINDI
+    private var preferOffline = true
+    private var retriedOnline = false
 
     companion object {
         fun isAvailable(context: Context): Boolean =
@@ -42,12 +48,34 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
     }
 
     fun start(language: AppLanguage) {
+        this.language = language
+        preferOffline = true
+        retriedOnline = false
         val rec = recognizer ?: createRecognizer()?.also { recognizer = it } ?: run {
             listener.onError(SpeechError.UNAVAILABLE)
+            listener.onStopped()
             return
         }
         rec.setRecognitionListener(callbacks)
         rec.startListening(buildIntent(language))
+    }
+
+    /**
+     * The on-device pack for this language is missing. Try once with the platform (online)
+     * recognizer. Returns false if that recognizer is not available on this device.
+     */
+    private fun retryOnline(): Boolean {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) return false
+        preferOffline = false
+        retriedOnline = true
+        main.post {
+            recognizer?.destroy()
+            val online = SpeechRecognizer.createSpeechRecognizer(context)
+            recognizer = online
+            online.setRecognitionListener(callbacks)
+            online.startListening(buildIntent(language))
+        }
+        return true
     }
 
     fun stop() {
@@ -72,7 +100,7 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (language == AppLanguage.HINDI) "hi-IN" else "en-IN")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
         }
@@ -92,7 +120,10 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
         override fun onEndOfSpeech() = Unit
 
         override fun onError(error: Int) {
-            listener.onError(mapError(error))
+            val mapped = mapError(error)
+            // Missing offline language pack: retry once online instead of showing an error.
+            if (mapped == SpeechError.LANGUAGE && !retriedOnline && retryOnline()) return
+            listener.onError(mapped)
             listener.onStopped()
         }
 
