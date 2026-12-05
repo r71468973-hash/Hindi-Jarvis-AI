@@ -52,6 +52,32 @@ class JarvisApiClient {
         }
     }
 
+    /** GET /api/models: the voice IDs the server allows for speech (empty when TTS is off). */
+    suspend fun voices(baseUrl: String, token: String): Result<List<String>> = safe {
+        val (status, body) = request("GET", baseUrl, "/api/models", token, body = null)
+        if (status !in 200..299) throw errorFor(status, body)
+        val tts = runCatching { JSONObject(body).getJSONObject("tts") }.getOrNull() ?: return@safe emptyList()
+        if (!tts.optBoolean("configured", false)) return@safe emptyList()
+        val list = tts.optJSONArray("voices") ?: JSONArray()
+        (0 until list.length()).map { list.getString(it) }
+    }
+
+    /**
+     * POST /api/tts: returns the MP3 bytes for [text]. The server holds the Fish Audio key.
+     * The app never sends a provider key, only the text and the voice ID.
+     */
+    suspend fun speech(baseUrl: String, token: String, text: String, voiceId: String): Result<ByteArray> = safe {
+        val payload = JSONObject()
+            .put("text", text)
+            .put("format", "mp3")
+            .apply { if (voiceId.isNotBlank()) put("voice_id", voiceId) }
+            .toString()
+        val (status, bytes) = requestBytes(baseUrl, "/api/tts", token, payload)
+        if (status !in 200..299) throw errorFor(status, String(bytes, Charsets.UTF_8))
+        if (bytes.isEmpty()) throw JarvisApiException("आवाज़ नहीं मिली। (Empty audio)")
+        bytes
+    }
+
     /** history: (role, content) pairs, oldest first. Roles are "user" or "assistant". */
     suspend fun chat(
         backendUrl: String,
@@ -127,6 +153,40 @@ class JarvisApiClient {
         }
     }
 
+    /** Like [request] but returns the raw response bytes (used for audio). Same HTTPS-only rule. */
+    private suspend fun requestBytes(
+        baseUrl: String,
+        path: String,
+        token: String,
+        body: String
+    ): Pair<Int, ByteArray> = withContext(Dispatchers.IO) {
+        val url = try {
+            URL(baseUrl.trim().trimEnd('/') + path)
+        } catch (e: Exception) {
+            throw JarvisApiException("बैकएंड URL गलत है। (Invalid backend URL)")
+        }
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            throw JarvisApiException("केवल HTTPS बैकएंड URL मान्य है। (HTTPS only)")
+        }
+        val conn = url.openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 60_000
+            conn.setRequestProperty("Accept", "audio/mpeg, application/json")
+            if (token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+            status to bytes
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     /**
      * Maps the Worker's error code (error.code in its JSON body) to a clear message.
      * The raw provider body is never shown: the Worker never sends one.
@@ -143,6 +203,11 @@ class JarvisApiClient {
             "upstream_unreachable", "provider_error", "empty_reply" ->
                 "AI सेवा अभी उपलब्ध नहीं है। बाद में प्रयास करें। (AI provider unavailable)"
             "invalid_messages", "invalid_body", "invalid_json" -> "अनुरोध का फ़ॉर्मेट गलत है। (Bad request)"
+            "provider_auth_error" -> "सर्वर पर AI key सही नहीं है। एडमिन से जाँच करवाएँ। (Server AI key rejected)"
+            "tts_not_configured" -> "सर्वर पर आवाज़ (TTS) सेट नहीं है। (Voice not configured on server)"
+            "voice_not_allowed" -> "यह आवाज़ सर्वर पर सक्षम नहीं है। दूसरी आवाज़ चुनें। (Voice not enabled)"
+            "tts_rate_limited" -> "आवाज़ सेवा की सीमा पहुँच गई। बाद में प्रयास करें। (Voice rate limited)"
+            "text_too_long", "invalid_text" -> "बोलने के लिए टेक्स्ट गलत है। (Invalid speech text)"
             else -> when (status) {
                 401, 403 -> "एक्सेस टोकन गलत है। Settings में टोकन जाँचें। (Invalid access token)"
                 404 -> "बैकएंड रूट नहीं मिला। URL जाँचें। (Route not found)"

@@ -78,6 +78,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agentic91.hindijarvis.data.ChatMessage
 import com.agentic91.hindijarvis.data.Role
+import com.agentic91.hindijarvis.data.SettingsStore
 import com.agentic91.hindijarvis.ui.components.VoiceOrb
 import com.agentic91.hindijarvis.ui.theme.JarvisColors
 import com.agentic91.hindijarvis.viewmodel.BackendState
@@ -564,6 +565,42 @@ fun SettingsScreen(viewModel: JarvisViewModel, onBack: () -> Unit) {
                 )
             }
         }
+        Text(lang.t("आवाज़ (Speech)", "Voice (speech)"), color = JarvisColors.TextDim, fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            JarvisFilterChip(
+                selected = state.speechEngine == SettingsStore.SPEECH_FISH,
+                onClick = { viewModel.setSpeechEngine(SettingsStore.SPEECH_FISH) },
+                label = "Fish Audio"
+            )
+            JarvisFilterChip(
+                selected = state.speechEngine == SettingsStore.SPEECH_DEVICE,
+                onClick = { viewModel.setSpeechEngine(SettingsStore.SPEECH_DEVICE) },
+                label = lang.t("डिवाइस", "Device")
+            )
+        }
+        if (state.speechEngine == SettingsStore.SPEECH_FISH) {
+            if (state.voices.isEmpty()) {
+                Text(
+                    text = lang.t(
+                        "सर्वर पर आवाज़ सेट नहीं है। डिवाइस आवाज़ इस्तेमाल होगी।",
+                        "No voice is set on the server. The device voice will be used."
+                    ),
+                    color = JarvisColors.TextDim,
+                    fontSize = 12.sp
+                )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.voices.forEachIndexed { index, id ->
+                        JarvisFilterChip(
+                            selected = state.voiceId == id || (state.voiceId.isEmpty() && index == 0),
+                            onClick = { viewModel.setVoice(id) },
+                            label = "Voice ${index + 1}"
+                        )
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
             value = token,
             onValueChange = { token = it },

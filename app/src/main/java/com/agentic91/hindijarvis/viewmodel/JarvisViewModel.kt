@@ -11,6 +11,7 @@ import com.agentic91.hindijarvis.data.SettingsStore
 import com.agentic91.hindijarvis.logic.LocalCommandProcessor
 import com.agentic91.hindijarvis.net.JarvisApiClient
 import com.agentic91.hindijarvis.net.isOnline
+import com.agentic91.hindijarvis.voice.RemotePlayer
 import com.agentic91.hindijarvis.voice.SpeechError
 import com.agentic91.hindijarvis.voice.SpeechInput
 import com.agentic91.hindijarvis.voice.TtsManager
@@ -42,7 +43,10 @@ data class JarvisUiState(
     val notice: String? = null,
     val backendState: BackendState = BackendState.UNKNOWN,
     val backendMessage: String = "",
-    val availableModels: List<String> = SettingsStore.SUPPORTED_MODELS
+    val availableModels: List<String> = SettingsStore.SUPPORTED_MODELS,
+    val voices: List<String> = emptyList(),
+    val speechEngine: String = SettingsStore.SPEECH_FISH,
+    val voiceId: String = ""
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -57,7 +61,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             speechAvailable = SpeechInput.isAvailable(application),
             backendUrl = settings.backendUrl,
             model = settings.model,
-            clientToken = settings.clientToken
+            clientToken = settings.clientToken,
+            speechEngine = settings.speechEngine,
+            voiceId = settings.voiceId
         )
     )
     val state: StateFlow<JarvisUiState> = _state.asStateFlow()
@@ -66,9 +72,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
     private var aiJob: Job? = null
+    private var speakJob: Job? = null
 
     private val speech = SpeechInput(application, object : SpeechInput.Listener {
         override fun onStarted() {
+            // Barge-in: when the user starts a new turn, Jarvis stops speaking at once.
+            stopSpeaking()
             _state.update { it.copy(listening = true, partial = "", notice = null) }
         }
 
@@ -99,6 +108,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         application,
         onSpeaking = { speaking -> _state.update { it.copy(speaking = speaking) } },
         onNotice = { notice -> _state.update { it.copy(notice = notice) } }
+    )
+
+    private val remote = RemotePlayer(
+        application,
+        onSpeaking = { speaking -> _state.update { it.copy(speaking = speaking) } }
     )
 
     init {
@@ -143,6 +157,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             api.models(url, token).fold(
                 onSuccess = { list ->
                     val ids = list.map { it.id }.ifEmpty { SettingsStore.SUPPORTED_MODELS }
+                    viewModelScope.launch {
+                        api.voices(url, token).onSuccess { v -> _state.update { it.copy(voices = v) } }
+                    }
                     _state.update {
                         it.copy(
                             backendState = BackendState.CONNECTED,
@@ -170,6 +187,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(model = model) }
     }
 
+    /** Saves the speech engine: "fish" (backend voice) or "device" (phone voice only). */
+    fun setSpeechEngine(engine: String) {
+        if (engine !in SettingsStore.SPEECH_ENGINES) return
+        settings.speechEngine = engine
+        if (engine == SettingsStore.SPEECH_DEVICE) stopSpeaking()
+        _state.update { it.copy(speechEngine = engine) }
+    }
+
+    /** Saves the voice ID. It must be one the server listed in GET /api/models. */
+    fun setVoice(voiceId: String) {
+        if (voiceId !in _state.value.voices) return
+        settings.voiceId = voiceId
+        _state.update { it.copy(voiceId = voiceId) }
+    }
+
     // ---- Voice ----
 
     fun onMicPressed() {
@@ -182,7 +214,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         // Stop speaking first so the microphone does not pick up Jarvis's own voice.
-        tts.stop()
+        stopSpeaking()
         speech.start(_state.value.language)
     }
 
@@ -197,7 +229,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun clearChat() {
         aiJob?.cancel()
         aiJob = null
-        tts.stop()
+        stopSpeaking()
         _messages.value = listOf(welcomeMessage(_state.value.language))
         _state.update { it.copy(thinking = false) }
     }
@@ -316,7 +348,55 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun respond(text: String) {
         addMessage(Role.ASSISTANT, text)
-        tts.speak(text, _state.value.language)
+        speakReply(text, _state.value.language)
+    }
+
+    /** Stops both the backend voice and the device voice. */
+    private fun stopSpeaking() {
+        speakJob?.cancel()
+        speakJob = null
+        remote.stop()
+        tts.stop()
+    }
+
+    /**
+     * Speaks a reply. With the Fish Audio engine the backend makes the audio. If that fails,
+     * the device voice is used and the user is told why. Nothing is hidden.
+     */
+    private fun speakReply(text: String, language: AppLanguage) {
+        val useServer = settings.speechEngine == SettingsStore.SPEECH_FISH &&
+            settings.backendUrl.isNotBlank() &&
+            isOnline(getApplication())
+        if (!useServer) {
+            tts.speak(text, language)
+            return
+        }
+        speakJob?.cancel()
+        speakJob = viewModelScope.launch {
+            val result = api.speech(settings.backendUrl, settings.clientToken, text, settings.voiceId)
+            result.fold(
+                onSuccess = { bytes ->
+                    try {
+                        remote.play(bytes)
+                    } catch (e: Exception) {
+                        speakFallback(text, language, tr("ऑडियो चलाया नहीं जा सका।", "Could not play the audio."))
+                    }
+                },
+                onFailure = { e -> speakFallback(text, language, e.message.orEmpty()) }
+            )
+        }
+    }
+
+    private fun speakFallback(text: String, language: AppLanguage, reason: String) {
+        _state.update {
+            it.copy(
+                notice = tr(
+                    "सर्वर आवाज़ नहीं चला पाया, डिवाइस आवाज़ में बोल रहा हूँ। $reason",
+                    "Server voice unavailable, using device voice. $reason"
+                )
+            )
+        }
+        tts.speak(text, language)
     }
 
     private fun addMessage(role: Role, text: String) {
@@ -364,6 +444,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         aiJob?.cancel()
         speech.release()
+        speakJob?.cancel()
+        remote.release()
         tts.shutdown()
         super.onCleared()
     }

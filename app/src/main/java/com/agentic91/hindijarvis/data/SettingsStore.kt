@@ -33,11 +33,26 @@ class SettingsStore(context: Context) {
         get() = AppLanguage.fromCode(prefs.getString(KEY_LANGUAGE, AppLanguage.HINDI.code))
         set(value) = prefs.edit().putString(KEY_LANGUAGE, value.code).apply()
 
+    /** Fish Audio voice ID chosen by the user. Empty means "server default". Not a secret. */
+    var voiceId: String
+        get() = prefs.getString(KEY_VOICE_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_VOICE_ID, value).apply()
+
+    /** "fish" = backend Fish Audio voice (default). "device" = phone's built-in TTS only. */
+    var speechEngine: String
+        get() = prefs.getString(KEY_SPEECH_ENGINE, SPEECH_FISH)?.takeIf { it in SPEECH_ENGINES } ?: SPEECH_FISH
+        set(value) = prefs.edit().putString(KEY_SPEECH_ENGINE, value).apply()
+
     companion object {
         /** Public URL of the deployed Cloudflare Worker. Not a secret. */
         const val DEFAULT_BACKEND_URL = "https://hindi-jarvis-ai.r71468973.workers.dev"
-        const val DEFAULT_MODEL = "gpt-4o-mini"
-        val SUPPORTED_MODELS = listOf("gpt-4o-mini", "gemini-2.5-flash")
+        /** "auto" = the server tries Groq, then OpenAI, then Gemini. */
+        const val DEFAULT_MODEL = "auto"
+        val SUPPORTED_MODELS = listOf("auto", "llama-3.3-70b-versatile", "gpt-4o-mini", "gemini-2.5-flash")
+
+        const val SPEECH_FISH = "fish"
+        const val SPEECH_DEVICE = "device"
+        val SPEECH_ENGINES = listOf(SPEECH_FISH, SPEECH_DEVICE)
 
         private const val SECURE_PREFS = "hindi_jarvis_secure"
         private const val LEGACY_PREFS = "hindi_jarvis_settings"
@@ -45,6 +60,8 @@ class SettingsStore(context: Context) {
         private const val KEY_MODEL = "model"
         private const val KEY_CLIENT_TOKEN = "client_token"
         private const val KEY_LANGUAGE = "language"
+        private const val KEY_VOICE_ID = "voice_id"
+        private const val KEY_SPEECH_ENGINE = "speech_engine"
 
         private fun createSecure(context: Context): SharedPreferences {
             // security-crypto 1.0.0 API: the master key is referenced by alias (kept in the Android Keystore).
