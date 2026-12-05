@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish the APKs as a GitHub Release (tag from app/build.gradle.kts versionName)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -88,8 +93,11 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    # Only publish from main or a manual run on main. Pull requests never publish.
-    if: github.ref == 'refs/heads/main'
+    # Publish when: a push to main, or a manual run that explicitly sets publish_release=true.
+    # Pull requests never publish.
+    if: >-
+      github.ref == 'refs/heads/main' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Scoped to this job only: the build job stays read-only.
@@ -142,10 +150,27 @@ jobs:
             gh release upload "$RELEASE_TAG" "$APK" "$RELEASE_APK" --clobber
           else
             echo "Creating release $RELEASE_TAG."
+            NOTES_FILE="$(mktemp)"
+            {
+              echo "Hindi Jarvis AI $RELEASE_TAG"
+              echo ""
+              echo "Download the Android app (debug-signed, for sideloading):"
+              echo "https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}/app-debug.apk"
+              echo ""
+              echo "Changes in this build:"
+              echo "- Backend: Groq LLM as the first provider, fallback Groq -> OpenAI -> Gemini on provider failures only"
+              echo "- Backend: streaming endpoint (/api/chat/stream), tool-call passthrough, Fish Audio TTS proxy (/api/tts)"
+              echo "- Android: Fish Audio voice playback through the backend, with a visible fallback to the device voice"
+              echo "- Android: barge-in (speech stops when a new turn starts)"
+              echo "- Android: speech engine (Fish Audio / Device) and voice selection in Settings"
+              echo "- Android: model list includes auto and Groq; offline commands and HUD UI unchanged"
+              echo ""
+              echo "API keys are never included in the app. They stay in Cloudflare Worker secrets."
+            } > "$NOTES_FILE"
             gh release create "$RELEASE_TAG" "$APK" "$RELEASE_APK" \
               --title "Hindi Jarvis AI $RELEASE_TAG" \
               --target "$GITHUB_SHA" \
-              --generate-notes
+              --notes-file "$NOTES_FILE"
           fi
 
       - name: Verify release asset
