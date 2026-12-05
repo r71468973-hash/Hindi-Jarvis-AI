@@ -1,5 +1,7 @@
 # Local development only. Copy to cloud/.dev.vars and fill in real values.
 # NEVER commit .dev.vars. Production secrets go in with `wrangler secret put`.
 JARVIS_ACCESS_TOKEN=replace-with-a-long-random-token
+GROQ_API_KEY=
 OPENAI_API_KEY=
 GEMINI_API_KEY=
+FISH_AUDIO_API_KEY=
