@@ -16,9 +16,9 @@ enum class SpeechError {
 }
 
 /**
- * Speech-to-text wrapper. Uses the platform's online recognizer first (Hindi and English),
- * which needs no offline language pack. The on-device recognizer is used only when the
- * platform recognizer is not available, and that case needs the offline pack.
+ * Speech-to-text wrapper. Offline first: the on-device recognizer is tried before anything else.
+ * The platform (online) recognizer is used only as a fallback, decided by [SpeechPolicy].
+ * Listeners are told which mode is running and when a fallback happens.
  *
  * Must be used from the main thread: SpeechRecognizer requires it.
  */
@@ -31,53 +31,66 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
         fun onResult(text: String)
         fun onError(error: SpeechError)
         fun onStopped()
+        /** The engine that is running now. Sent before each session starts and after a fallback. */
+        fun onMode(mode: SpeechMode)
+        /** The offline engine could not run, so the online engine is being used. */
+        fun onFallback()
     }
 
     private var recognizer: SpeechRecognizer? = null
     private val main = Handler(Looper.getMainLooper())
     private var language: AppLanguage = AppLanguage.HINDI
-    // Online recognition first. Offline language packs are optional and used only as a fallback.
-    private var preferOffline = false
-    private var retriedOnline = false
+    private var mode: SpeechMode = SpeechMode.ONLINE
+    private var fellBack = false
 
     companion object {
         fun isAvailable(context: Context): Boolean =
             SpeechRecognizer.isRecognitionAvailable(context) || onDeviceAvailable(context)
 
+        /** The mode a new session will start in on this device. */
+        fun preferredMode(context: Context): SpeechMode =
+            SpeechPolicy.initialMode(onDeviceAvailable(context), onlineAvailable(context)) ?: SpeechMode.ONLINE
+
         private fun onDeviceAvailable(context: Context): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
+        private fun onlineAvailable(context: Context): Boolean =
+            SpeechRecognizer.isRecognitionAvailable(context)
     }
 
     fun start(language: AppLanguage) {
         this.language = language
-        preferOffline = false
-        retriedOnline = false
-        val rec = recognizer ?: createRecognizer()?.also { recognizer = it } ?: run {
+        fellBack = false
+        val initial = SpeechPolicy.initialMode(onDeviceAvailable(context), onlineAvailable(context))
+        if (initial == null) {
             listener.onError(SpeechError.UNAVAILABLE)
             listener.onStopped()
             return
         }
-        rec.setRecognitionListener(callbacks)
-        rec.startListening(buildIntent(language))
+        launch(initial)
     }
 
-    /**
-     * The on-device pack for this language is missing. Try once with the platform (online)
-     * recognizer. Returns false if that recognizer is not available on this device.
-     */
-    private fun retryOnline(): Boolean {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) return false
-        preferOffline = false
-        retriedOnline = true
-        main.post {
-            recognizer?.destroy()
-            val online = SpeechRecognizer.createSpeechRecognizer(context)
-            recognizer = online
-            online.setRecognitionListener(callbacks)
-            online.startListening(buildIntent(language))
+    /** Creates the recognizer for [newMode], starts a session, and tells the listener. */
+    private fun launch(newMode: SpeechMode) {
+        mode = newMode
+        listener.onMode(newMode)
+        recognizer?.destroy()
+        val rec = when (newMode) {
+            SpeechMode.OFFLINE -> SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            SpeechMode.ONLINE -> SpeechRecognizer.createSpeechRecognizer(context)
         }
-        return true
+        recognizer = rec
+        rec.setRecognitionListener(callbacks)
+        rec.startListening(buildIntent(language, preferOffline = newMode == SpeechMode.OFFLINE))
+    }
+
+    /** Offline engine failed. Start the online engine once, and tell the user why. */
+    private fun fallBackOnline() {
+        fellBack = true
+        listener.onFallback()
+        // Destroy and create on the main thread, outside the callback that reported the error.
+        main.post { launch(SpeechMode.ONLINE) }
     }
 
     fun stop() {
@@ -89,18 +102,7 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
         recognizer = null
     }
 
-    private fun createRecognizer(): SpeechRecognizer? {
-        return when {
-            SpeechRecognizer.isRecognitionAvailable(context) -> SpeechRecognizer.createSpeechRecognizer(context)
-            onDeviceAvailable(context) -> {
-                preferOffline = true
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-            }
-            else -> null
-        }
-    }
-
-    private fun buildIntent(language: AppLanguage): Intent =
+    private fun buildIntent(language: AppLanguage, preferOffline: Boolean): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (language == AppLanguage.HINDI) "hi-IN" else "en-IN")
@@ -126,8 +128,11 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
 
         override fun onError(error: Int) {
             val mapped = mapError(error)
-            // Missing offline language pack: retry once online instead of showing an error.
-            if (mapped == SpeechError.LANGUAGE && preferOffline && !retriedOnline && retryOnline()) return
+            val onlineOk = onlineAvailable(context)
+            if (!fellBack && SpeechPolicy.nextAfterError(mode, mapped, onlineOk) == SpeechNext.FALL_BACK_ONLINE) {
+                fallBackOnline()
+                return
+            }
             listener.onError(mapped)
             listener.onStopped()
         }

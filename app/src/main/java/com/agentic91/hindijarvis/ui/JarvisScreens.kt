@@ -79,6 +79,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.agentic91.hindijarvis.data.ChatMessage
 import com.agentic91.hindijarvis.data.Role
 import com.agentic91.hindijarvis.data.SettingsStore
+import com.agentic91.hindijarvis.voice.SpeechMode
 import com.agentic91.hindijarvis.ui.components.VoiceOrb
 import com.agentic91.hindijarvis.ui.theme.JarvisColors
 import com.agentic91.hindijarvis.viewmodel.BackendState
@@ -656,6 +657,10 @@ private fun StatusInfoCard(lang: AppLanguage, state: JarvisUiState) {
             InfoRow(
                 lang.t("स्पीच पहचान", "Speech recognition"),
                 if (state.speechAvailable) lang.t("उपलब्ध", "Available") else lang.t("उपलब्ध नहीं", "Not available")
+            )
+            InfoRow(
+                lang.t("स्पीच मोड", "Speech mode"),
+                if (state.speechMode == SpeechMode.OFFLINE) "OFFLINE" else "ONLINE"
             )
             InfoRow(
                 lang.t("माइक्रोफ़ोन अनुमति", "Microphone permission"),
