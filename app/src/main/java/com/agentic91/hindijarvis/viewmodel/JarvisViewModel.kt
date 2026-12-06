@@ -482,8 +482,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun welcomeMessage(language: AppLanguage) = ChatMessage(
         role = Role.ASSISTANT,
         text = language.t(
-            "नमस्ते! मैं Hindi Jarvis हूँ। माइक दबाकर बोलें या नीचे लिखें।",
-            "Hello! I am Hindi Jarvis. Press the mic to speak or type below."
+            "नमस्ते! मैं Jarvis हूँ। माइक दबाकर बोलें या नीचे लिखें।",
+            "Hello! I am Jarvis. Press the mic to speak or type below."
         )
     )
 
