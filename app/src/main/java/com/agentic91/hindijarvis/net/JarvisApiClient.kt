@@ -31,6 +31,7 @@ class JarvisApiClient {
     /** GET /health. Succeeds only if the server answers with ok=true. */
     suspend fun health(baseUrl: String): Result<Unit> = safe {
         val (status, body) = request("GET", baseUrl, "/health", token = "", body = null)
+        if (status == 404) throw routeMissing("/health")
         if (status !in 200..299) throw errorFor(status, body)
         val ok = runCatching { JSONObject(body).optBoolean("ok", false) }.getOrDefault(false)
         if (!ok) throw JarvisApiException("सर्वर ने सही स्थिति नहीं दी। (Unexpected health response)")
@@ -40,6 +41,7 @@ class JarvisApiClient {
     /** GET /api/models. Needs the access token. */
     suspend fun models(baseUrl: String, token: String): Result<List<BackendModel>> = safe {
         val (status, body) = request("GET", baseUrl, "/api/models", token, body = null)
+        if (status == 404) throw routeMissing("/api/models")
         if (status !in 200..299) throw errorFor(status, body)
         val list: JSONArray = try {
             JSONObject(body).getJSONArray("models")
@@ -159,6 +161,12 @@ class JarvisApiClient {
             conn.disconnect()
         }
     }
+
+    /** A 404 on a specific path: say which route is missing so the cause is visible. */
+    private fun routeMissing(path: String): JarvisApiException = JarvisApiException(
+        "सर्वर पर $path रूट नहीं मिला। बैकएंड URL और Worker deploy जाँचें। (Route $path not found)",
+        "route_missing"
+    )
 
     /** Like [request] but returns the raw response bytes (used for audio). Same HTTPS-only rule. */
     private suspend fun requestBytes(

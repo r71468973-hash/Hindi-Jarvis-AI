@@ -35,7 +35,8 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
     private var recognizer: SpeechRecognizer? = null
     private val main = Handler(Looper.getMainLooper())
     private var language: AppLanguage = AppLanguage.HINDI
-    private var preferOffline = true
+    // Online recognition first. Offline language packs are optional and used only as a fallback.
+    private var preferOffline = false
     private var retriedOnline = false
 
     companion object {
@@ -49,7 +50,7 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
 
     fun start(language: AppLanguage) {
         this.language = language
-        preferOffline = true
+        preferOffline = false
         retriedOnline = false
         val rec = recognizer ?: createRecognizer()?.also { recognizer = it } ?: run {
             listener.onError(SpeechError.UNAVAILABLE)
@@ -89,8 +90,11 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
 
     private fun createRecognizer(): SpeechRecognizer? {
         return when {
-            onDeviceAvailable(context) -> SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
             SpeechRecognizer.isRecognitionAvailable(context) -> SpeechRecognizer.createSpeechRecognizer(context)
+            onDeviceAvailable(context) -> {
+                preferOffline = true
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            }
             else -> null
         }
     }
@@ -122,7 +126,7 @@ class SpeechInput(private val context: Context, private val listener: Listener) 
         override fun onError(error: Int) {
             val mapped = mapError(error)
             // Missing offline language pack: retry once online instead of showing an error.
-            if (mapped == SpeechError.LANGUAGE && !retriedOnline && retryOnline()) return
+            if (mapped == SpeechError.LANGUAGE && preferOffline && !retriedOnline && retryOnline()) return
             listener.onError(mapped)
             listener.onStopped()
         }
