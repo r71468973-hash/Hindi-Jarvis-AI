@@ -443,16 +443,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             "I didn't catch that. Please try again."
         )
         SpeechError.NETWORK -> tr(
-            "स्पीच सेवा से कनेक्शन नहीं हो पाया। ऑफलाइन हिंदी पहचान के लिए भाषा डाउनलोड करें, या टेक्स्ट से लिखें।",
-            "Could not reach the speech service. Download offline speech data or type your command."
+            "स्पीच सेवा से कनेक्शन नहीं हो पाया। इंटरनेट जाँचें और फिर बोलें, या टेक्स्ट से लिखें।",
+            "Could not reach the speech service. Check your internet and try again, or type your command."
         )
         SpeechError.PERMISSION -> tr(
             "माइक्रोफ़ोन की अनुमति नहीं है। अनुमति दें और फिर प्रयास करें।",
             "Microphone permission is missing. Grant it and try again."
         )
         SpeechError.LANGUAGE -> tr(
-            "इस भाषा का स्पीच डेटा डिवाइस पर नहीं है। Google Speech से हिंदी/अंग्रेज़ी ऑफलाइन पैक डाउनलोड करें, या टेक्स्ट से लिखें।",
-            "This language's speech data is not installed. Download the offline pack or type your command."
+            "इस डिवाइस पर हिंदी वॉइस सेवा उपलब्ध नहीं है। टेक्स्ट से लिखें।",
+            "Hindi voice recognition is not available on this device. Type your command."
         )
         SpeechError.BUSY -> tr(
             "वॉइस इंजन व्यस्त है। थोड़ी देर बाद प्रयास करें।",

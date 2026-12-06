@@ -16,8 +16,9 @@ enum class SpeechError {
 }
 
 /**
- * Speech-to-text wrapper. Prefers on-device recognition (Android 12+) so it can work
- * offline, and falls back to the platform recognizer otherwise.
+ * Speech-to-text wrapper. Uses the platform's online recognizer first (Hindi and English),
+ * which needs no offline language pack. The on-device recognizer is used only when the
+ * platform recognizer is not available, and that case needs the offline pack.
  *
  * Must be used from the main thread: SpeechRecognizer requires it.
  */
