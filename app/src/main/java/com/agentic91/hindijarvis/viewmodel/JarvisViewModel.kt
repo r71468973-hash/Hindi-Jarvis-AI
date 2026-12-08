@@ -15,7 +15,6 @@ import com.agentic91.hindijarvis.net.isOnline
 import com.agentic91.hindijarvis.voice.RemotePlayer
 import com.agentic91.hindijarvis.voice.SpeechError
 import com.agentic91.hindijarvis.voice.SpeechInput
-import com.agentic91.hindijarvis.voice.SpeechMode
 import com.agentic91.hindijarvis.voice.TtsManager
 import java.time.ZonedDateTime
 import kotlinx.coroutines.Job
@@ -38,7 +37,6 @@ data class JarvisUiState(
     val partial: String = "",
     val online: Boolean = false,
     val speechAvailable: Boolean = false,
-    val speechMode: SpeechMode = SpeechMode.OFFLINE,
     val micGranted: Boolean = false,
     val backendUrl: String = "",
     val model: String = SettingsStore.DEFAULT_MODEL,
@@ -62,7 +60,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             language = settings.language,
             online = isOnline(application),
             speechAvailable = SpeechInput.isAvailable(application),
-            speechMode = SpeechInput.preferredMode(application),
             backendUrl = settings.backendUrl,
             model = settings.model,
             clientToken = settings.clientToken,
@@ -103,21 +100,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         override fun onError(error: SpeechError) {
             // One banner, replaced on each failure. Speech errors are never added to the chat history.
             _state.update { it.copy(partial = "", notice = speechErrorText(error)) }
-        }
-
-        override fun onMode(mode: SpeechMode) {
-            _state.update { it.copy(speechMode = mode) }
-        }
-
-        override fun onFallback() {
-            _state.update {
-                it.copy(
-                    notice = tr(
-                        "ऑफलाइन हिंदी पहचान उपलब्ध नहीं है। ऑनलाइन पहचान इस्तेमाल हो रही है।",
-                        "Offline speech is not available. Using online recognition."
-                    )
-                )
-            }
         }
 
         override fun onStopped() {
