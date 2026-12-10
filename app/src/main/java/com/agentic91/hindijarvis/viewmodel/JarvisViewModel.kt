@@ -77,10 +77,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     /** Set when the server voice cannot work in this session. Device voice is used instead. */
     private var serverVoiceDisabled = false
 
+    // Always-listening: the mic restarts by itself while the app is open, unless Jarvis is speaking or busy.
+    /** False only after the user taps the mic button to stop it. */
+    private var autoListen = true
+    /** True while the app is in the foreground (Android blocks mic use from background apps). */
+    private var foreground = false
+    private var lastSpeechError: SpeechError? = null
+
     private val speech = SpeechInput(application, object : SpeechInput.Listener {
         override fun onStarted() {
             // Barge-in: when the user starts a new turn, Jarvis stops speaking at once.
             stopSpeaking()
+            lastSpeechError = null
             _state.update { it.copy(listening = true, partial = "", notice = null) }
         }
 
@@ -93,29 +101,34 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onResult(text: String) {
+            lastSpeechError = null
             _state.update { it.copy(partial = "") }
             submit(text)
         }
 
         override fun onError(error: SpeechError) {
             // One banner, replaced on each failure. Speech errors are never added to the chat history.
-            _state.update { it.copy(partial = "", notice = speechErrorText(error)) }
+            lastSpeechError = error
+            // "Nothing heard" happens every quiet moment in always-listening mode, so it is not shown.
+            val quiet = error == SpeechError.NO_MATCH || error == SpeechError.TIMEOUT
+            _state.update { it.copy(partial = "", notice = if (quiet) it.notice else speechErrorText(error)) }
         }
 
         override fun onStopped() {
             _state.update { it.copy(listening = false, level = 0f) }
+            scheduleListenAgain()
         }
     })
 
     private val tts = TtsManager(
         application,
-        onSpeaking = { speaking -> _state.update { it.copy(speaking = speaking) } },
+        onSpeaking = ::onSpeakingChanged,
         onNotice = { notice -> _state.update { it.copy(notice = notice) } }
     )
 
     private val remote = RemotePlayer(
         application,
-        onSpeaking = { speaking -> _state.update { it.copy(speaking = speaking) } }
+        onSpeaking = ::onSpeakingChanged
     )
 
     init {
@@ -208,10 +221,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // ---- Voice ----
 
     fun onMicPressed() {
-        if (_state.value.listening) speech.stop() else startListening()
+        if (_state.value.listening) {
+            autoListen = false
+            speech.stop()
+        } else {
+            startListening()
+        }
     }
 
     fun startListening() {
+        autoListen = true
         // One recognizer session at a time: ignore taps while a session is already running.
         if (_state.value.listening) return
         if (!_state.value.speechAvailable) {
@@ -225,6 +244,44 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setMicGranted(granted: Boolean) {
         _state.update { it.copy(micGranted = granted) }
+        resumeListeningIfIdle()
+    }
+
+    /** Called from the activity. Listening pauses in the background and resumes in the foreground. */
+    fun setForeground(value: Boolean) {
+        foreground = value
+        if (value) resumeListeningIfIdle() else speech.stop()
+    }
+
+    private fun onSpeakingChanged(speaking: Boolean) {
+        _state.update { it.copy(speaking = speaking) }
+        // Mic stays off while Jarvis speaks (so it does not hear itself), and restarts after.
+        if (!speaking) viewModelScope.launch {
+            delay(600)
+            resumeListeningIfIdle()
+        }
+    }
+
+    private fun scheduleListenAgain() {
+        val error = lastSpeechError
+        // Permission and missing-engine errors will not clear by retrying.
+        if (error == SpeechError.PERMISSION || error == SpeechError.UNAVAILABLE) return
+        val delayMs = when (error) {
+            null -> 500L
+            SpeechError.NETWORK -> 5_000L
+            else -> 1_500L
+        }
+        viewModelScope.launch {
+            delay(delayMs)
+            resumeListeningIfIdle()
+        }
+    }
+
+    private fun resumeListeningIfIdle() {
+        val s = _state.value
+        if (!foreground || !autoListen || !s.micGranted || !s.speechAvailable) return
+        if (s.listening || s.speaking || s.thinking) return
+        startListening()
     }
 
     // ---- Text input and commands ----
@@ -353,6 +410,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun respond(text: String) {
         addMessage(Role.ASSISTANT, text)
+        // Mark speaking before the audio starts, so the mic does not restart in between.
+        _state.update { it.copy(speaking = true) }
         speakReply(text, _state.value.language)
     }
 
